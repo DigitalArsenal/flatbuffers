@@ -56,6 +56,21 @@ int fb_mlkem1024_dec(uint8_t* ss, const uint8_t* ct, const uint8_t* sk);
 
 namespace flatbuffers {
 
+namespace internal {
+
+// Post-quantum key exchange helpers. Each backend below defines them; they are
+// used only in this file, and are declared here so every definition has a
+// previous declaration (-Wmissing-declarations).
+bool RandomBytes(uint8_t* out, size_t size);
+bool X25519PublicFromPrivate(const uint8_t* private_key, uint8_t* public_key);
+bool MlKemPublicKeyFromSeed(int level, const uint8_t* seed, uint8_t* public_key);
+bool MlKemEncapsulate(int level, const uint8_t* public_key, const uint8_t* coins,
+                      uint8_t* ciphertext, uint8_t* shared_secret);
+bool MlKemDecapsulate(int level, const uint8_t* seed, const uint8_t* ciphertext,
+                      uint8_t* shared_secret);
+
+}  // namespace internal
+
 // =============================================================================
 // Secure Memory Clearing (VULN-NEW-002 fix)
 // =============================================================================

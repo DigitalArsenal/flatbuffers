@@ -17,11 +17,12 @@
 #ifndef FLATBUFFERS_ENCRYPTION_H_
 #define FLATBUFFERS_ENCRYPTION_H_
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
-#include <array>
 
 #include "flatbuffers/flatbuffers.h"
 #include "flatbuffers/reflection.h"
@@ -85,6 +86,49 @@ constexpr size_t kP384PrivateKeySize = 48;
 constexpr size_t kP384PublicKeySize = 49;        // compressed
 constexpr size_t kP384SignatureSize = 96;        // r + s
 
+// Post-quantum key encapsulation (FIPS 203 ML-KEM) and the hybrid
+// X25519 + ML-KEM-768 exchange (SDS ENC 1.0.3, KeyExchange 3..5).
+//
+// Private keys are seeds:
+//   MLKEM768 / MLKEM1024: the 64-byte FIPS 203 seed d || z (Go's
+//     mlkem.NewDecapsulationKey768/1024 and OpenSSL's ML-KEM "seed" use the
+//     same bytes).
+//   X25519_MLKEM768: the 32-byte X-Wing seed of Go 1.26
+//     crypto/hpke.MLKEM768X25519().NewPrivateKey: SHAKE256(seed) yields the
+//     ML-KEM-768 seed d || z (64 bytes), then the X25519 private key (32).
+// Public keys:
+//   MLKEM768: 1184 bytes; MLKEM1024: 1568 bytes.
+//   X25519_MLKEM768: X25519 (32) || ML-KEM-768 (1184) = 1216 bytes. (Go's
+//     hpke encoding is the reverse, ML-KEM-768 || X25519.)
+// Encapsulation (ENC fields):
+//   EPHEMERAL_PUBLIC_KEY: the 32-byte X25519 ephemeral public key for
+//     X25519_MLKEM768, an empty vector for MLKEM768 / MLKEM1024.
+//   KEM_CIPHERTEXT: 1088 bytes (ML-KEM-768) or 1568 bytes (ML-KEM-1024).
+// The X25519_MLKEM768 shared secret is X-Wing's (Go 1.26 crypto/hpke):
+//   SHA3-256(ss_MLKEM768 || ss_X25519 || ct_X25519 || pk_X25519 || "\\.//^\\")
+// with the 6-byte label 5c 2e 2f 2f 5e 5c.
+constexpr size_t kMLKEMSeedSize = 64;
+constexpr size_t kMLKEMSharedSecretSize = 32;
+constexpr size_t kMLKEMEncapsulationRandomSize = 32;
+constexpr size_t kMLKEM768PublicKeySize = 1184;
+constexpr size_t kMLKEM768CiphertextSize = 1088;
+constexpr size_t kMLKEM1024PublicKeySize = 1568;
+constexpr size_t kMLKEM1024CiphertextSize = 1568;
+constexpr size_t kX25519MLKEM768SeedSize = 32;
+constexpr size_t kX25519MLKEM768PublicKeySize =
+    kX25519PublicKeySize + kMLKEM768PublicKeySize;  // 1216
+// Hybrid encapsulation randomness: ML-KEM m (32) || X25519 ephemeral key (32)
+constexpr size_t kX25519MLKEM768EncapsulationRandomSize = 64;
+constexpr uint8_t kXWingLabel[6] = {0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c};
+
+// AES-256-GCM (NIST SP 800-38D)
+constexpr size_t kAESGCMNonceSize = 12;
+constexpr size_t kAESGCMTagSize = 16;
+
+// Hash sizes
+constexpr size_t kSha3_256Size = 32;
+constexpr size_t kSha384Size = 48;
+
 // =============================================================================
 // Error handling
 // =============================================================================
@@ -127,13 +171,34 @@ struct EncryptionResult {
 // =============================================================================
 
 /**
- * Supported key exchange algorithms
+ * Supported key exchange algorithms. Ordinals 0-5 are the SDS ENC 1.0.3
+ * KeyExchange wire values; P384 is not in ENC and takes the next free value.
  */
 enum class KeyExchangeAlgorithm {
-  X25519 = 0,      // Curve25519 ECDH (RFC 7748)
-  Secp256k1 = 1,   // Bitcoin/Ethereum curve ECDH
-  P256 = 2,        // NIST P-256/secp256r1 ECDH
-  P384 = 3,        // NIST P-384/secp384r1 ECDH
+  X25519 = 0,           // Curve25519 ECDH (RFC 7748)
+  Secp256k1 = 1,        // Bitcoin/Ethereum curve ECDH
+  P256 = 2,             // NIST P-256/secp256r1 ECDH
+  X25519_MLKEM768 = 3,  // Hybrid X25519 + ML-KEM-768 (X-Wing combiner)
+  MLKEM768 = 4,         // FIPS 203 ML-KEM-768 (NIST level 3)
+  MLKEM1024 = 5,        // FIPS 203 ML-KEM-1024 (NIST level 5)
+  P384 = 6,             // NIST P-384/secp384r1 ECDH
+};
+
+/**
+ * Symmetric algorithms (SDS ENC 1.0.3 SymmetricAlgo wire values).
+ */
+enum class SymmetricAlgorithm : uint8_t {
+  AES_256_CTR = 0,  // size-preserving, unauthenticated
+  AES_256_GCM = 1,  // authenticated; 16-byte tag in ENC.AUTH_TAG
+};
+
+/**
+ * Key derivation functions (SDS ENC 1.0.3 KDF wire values).
+ */
+enum class KeyDerivationFunction : uint8_t {
+  HKDF_SHA256 = 0,  // RFC 5869 over SHA-256
+  HKDF_SHA384 = 1,  // RFC 5869 over SHA-384
+  SHAKE256 = 2,     // FIPS 202 XOF, see DeriveKeyWithKDF
 };
 
 /**
@@ -454,6 +519,165 @@ bool P384SharedSecret(
     const uint8_t* private_key,
     const uint8_t* public_key, size_t public_key_size,
     uint8_t* shared_secret);
+
+// =============================================================================
+// Post-quantum key encapsulation (ML-KEM, X25519 + ML-KEM-768)
+// =============================================================================
+
+/**
+ * Output of a KEM encapsulation, in SDS ENC 1.0.3 terms.
+ */
+struct KemEncapsulation {
+  std::vector<uint8_t> shared_secret;         // 32 bytes
+  std::vector<uint8_t> ephemeral_public_key;  // ENC.EPHEMERAL_PUBLIC_KEY
+  std::vector<uint8_t> kem_ciphertext;        // ENC.KEM_CIPHERTEXT
+};
+
+/** True for X25519_MLKEM768, MLKEM768 and MLKEM1024. */
+bool IsKemAlgorithm(KeyExchangeAlgorithm algorithm);
+
+/** Private-key (seed), public-key and KEM-ciphertext sizes; 0 if not a KEM. */
+size_t KemPrivateKeySize(KeyExchangeAlgorithm algorithm);
+size_t KemPublicKeySize(KeyExchangeAlgorithm algorithm);
+size_t KemCiphertextSize(KeyExchangeAlgorithm algorithm);
+/** Size of the explicit randomness KemEncapsulate accepts (32 or 64). */
+size_t KemEncapsulationRandomSize(KeyExchangeAlgorithm algorithm);
+
+/**
+ * Key pair from a seed (see the size comments above). Deterministic: equal
+ * to Go 1.26's mlkem.NewDecapsulationKey768/1024(seed) and, for
+ * X25519_MLKEM768, to hpke.MLKEM768X25519().NewPrivateKey(seed). The
+ * private_key of the result is the seed. Empty on error.
+ */
+KeyPair KemKeyPairFromSeed(KeyExchangeAlgorithm algorithm, const uint8_t* seed,
+                           size_t seed_size);
+
+/** Key pair from a fresh CSPRNG seed. */
+KeyPair KemGenerateKeyPair(KeyExchangeAlgorithm algorithm);
+
+/**
+ * Encapsulate a shared secret to a recipient public key.
+ * @param randomness nullptr to draw from the CSPRNG; otherwise
+ *        KemEncapsulationRandomSize(algorithm) bytes: the ML-KEM message m
+ *        (32), followed for X25519_MLKEM768 by the X25519 ephemeral private
+ *        key (32). For known-answer tests only.
+ */
+EncryptionResult KemEncapsulate(KeyExchangeAlgorithm algorithm,
+                                const uint8_t* recipient_public_key,
+                                size_t recipient_public_key_size,
+                                KemEncapsulation* out,
+                                const uint8_t* randomness = nullptr,
+                                size_t randomness_size = 0);
+
+/**
+ * Decapsulate: recover the 32-byte shared secret from the ENC fields.
+ * ML-KEM decapsulation never fails on a well-sized ciphertext (FIPS 203
+ * implicit rejection): a tampered ciphertext yields an unrelated secret, so
+ * the AEAD tag is what detects it.
+ */
+EncryptionResult KemDecapsulate(
+    KeyExchangeAlgorithm algorithm, const uint8_t* private_key,
+    size_t private_key_size, const uint8_t* ephemeral_public_key,
+    size_t ephemeral_public_key_size, const uint8_t* kem_ciphertext,
+    size_t kem_ciphertext_size, uint8_t* shared_secret);
+
+/**
+ * X-Wing combiner (Go 1.26 crypto/hpke.MLKEM768X25519):
+ * SHA3-256(ss_mlkem || ss_x25519 || ct_x25519 || pk_x25519 || kXWingLabel).
+ * All inputs 32 bytes. False if SHA3-256 is unavailable (fallback backend).
+ */
+bool XWingCombiner(const uint8_t* ss_mlkem, const uint8_t* ss_x25519,
+                   const uint8_t* ct_x25519, const uint8_t* pk_x25519,
+                   uint8_t* shared_secret);
+
+// =============================================================================
+// Authenticated encryption and KDFs for SDS ENC 1.0.3
+// =============================================================================
+
+/** SHA3-256 (FIPS 202). False on the fallback backend. */
+bool Sha3_256Hash(const uint8_t* data, size_t size, uint8_t* hash);
+
+/** SHAKE256 (FIPS 202) with out_size bytes of output. */
+bool Shake256(const uint8_t* data, size_t size, uint8_t* out, size_t out_size);
+
+/** HKDF-SHA384 (RFC 5869). HKDF() stays HKDF-SHA256. */
+bool HKDFSha384(const uint8_t* ikm, size_t ikm_size, const uint8_t* salt,
+                size_t salt_size, const uint8_t* info, size_t info_size,
+                uint8_t* okm, size_t okm_size);
+
+/**
+ * Derive okm_size bytes with an ENC KDF:
+ *   HKDF_SHA256: HKDF(ikm, salt, info)
+ *   HKDF_SHA384: HKDFSha384(ikm, salt, info)
+ *   SHAKE256:    SHAKE256(BE32(|salt|) || salt || BE32(|ikm|) || ikm || info)
+ */
+bool DeriveKeyWithKDF(KeyDerivationFunction kdf, const uint8_t* ikm,
+                      size_t ikm_size, const uint8_t* salt, size_t salt_size,
+                      const uint8_t* info, size_t info_size, uint8_t* okm,
+                      size_t okm_size);
+
+/**
+ * AES-256-GCM. Encrypts `data` in place and writes the 16-byte tag.
+ */
+bool AesGcmEncrypt(const uint8_t* key, const uint8_t* nonce, const uint8_t* aad,
+                   size_t aad_size, uint8_t* data, size_t size, uint8_t* tag);
+
+/**
+ * AES-256-GCM decrypt in place. False (data unchanged) if the tag does not
+ * verify.
+ */
+bool AesGcmDecrypt(const uint8_t* key, const uint8_t* nonce, const uint8_t* aad,
+                   size_t aad_size, uint8_t* data, size_t size,
+                   const uint8_t* tag);
+
+/**
+ * The 12-byte nonce of a record: nonce_start + record_index as a 96-bit
+ * big-endian addition (flatc-wasm's deriveNonce).
+ */
+void DeriveRecordNonce(const uint8_t* nonce_start, uint64_t record_index,
+                       uint8_t* nonce);
+
+/**
+ * The 32-byte ENC session key of a KEM (or ECDH) shared secret:
+ * KDF(ikm = shared_secret, no salt, info = ENC.CONTEXT bytes). With
+ * HKDF_SHA256 this is the key flatc-wasm has always derived for the
+ * classical exchanges. Build an EncryptionContext from it.
+ */
+bool DeriveEncSessionKey(KeyDerivationFunction kdf,
+                         const uint8_t* shared_secret,
+                         size_t shared_secret_size, const uint8_t* context,
+                         size_t context_size, uint8_t* session_key);
+
+/**
+ * The [offset, length) of every encrypted instance in a buffer (the fields
+ * EncryptBuffer format 3 and EncryptBufferAuthenticated encrypt), in buffer
+ * order. For implementations in other languages and for tests.
+ */
+EncryptionResult GetEncryptedSpans(
+    const uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
+    size_t schema_size, std::vector<std::pair<uint32_t, uint32_t>>* spans);
+
+/**
+ * Authenticated field encryption (SymmetricAlgo AES_256_GCM). The same
+ * (encrypted) fields as format 3 are encrypted in place, as one AES-256-GCM
+ * message: their bytes in buffer order, under the record key
+ * HKDF-SHA256(ctx key, no salt, "flatbuffers-buffer-gcm" || BE32(record_index))
+ * and the nonce DeriveRecordNonce(nonce_start, record_index). The additional
+ * data is the whole buffer with those bytes zeroed, followed by `aad`, so the
+ * tag (ENC AUTH_TAG) also authenticates every unencrypted byte. Decryption
+ * verifies the tag before changing any byte.
+ */
+EncryptionResult EncryptBufferAuthenticated(
+    uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
+    size_t schema_size, const EncryptionContext& ctx, uint32_t record_index,
+    const uint8_t* nonce_start, const uint8_t* aad, size_t aad_size,
+    uint8_t* auth_tag);
+
+EncryptionResult DecryptBufferAuthenticated(
+    uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
+    size_t schema_size, const EncryptionContext& ctx, uint32_t record_index,
+    const uint8_t* nonce_start, const uint8_t* aad, size_t aad_size,
+    const uint8_t* auth_tag);
 
 // =============================================================================
 // Digital Signatures

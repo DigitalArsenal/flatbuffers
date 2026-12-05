@@ -1336,6 +1336,184 @@ const uint8_t* wasm_he_multiply_plain(int32_t ctx_id,
   return g_he_output.data();
 }
 
+// ---- Post-quantum parameters, noise budget, flooding, batched slots ----
+
+static flatbuffers::he::HEContext* FindHEContext(int32_t ctx_id) {
+  auto it = g_he_contexts.find(ctx_id);
+  if (it == g_he_contexts.end()) {
+    flatbuffers::wasm::SetError("HE context not found");
+    return nullptr;
+  }
+  return it->second.get();
+}
+
+static int32_t StoreHEContext(flatbuffers::he::HEContext&& context,
+                              const char* what) {
+  if (!context.IsValid()) {
+    flatbuffers::wasm::SetError(
+        std::string(what) +
+        ": unsupported degree or security level (degrees 8192, 16384, "
+        "32768; levels 1 = kPQ128, 2 = kPQ192)");
+    return -1;
+  }
+  const int32_t id = g_next_he_context_id++;
+  g_he_contexts[id] =
+      std::make_unique<flatbuffers::he::HEContext>(std::move(context));
+  return id;
+}
+
+// level: 1 = kPQ128, 2 = kPQ192 (0 = the default, kPQ192).
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_he_context_create_client_ex(uint32_t poly_degree, uint32_t level) {
+  using namespace flatbuffers::he;
+  try {
+    return StoreHEContext(
+        HEContext::CreateClient(
+            poly_degree ? poly_degree : kDefaultPolyModulusDegree,
+            HEScheme::BFV,
+            level ? static_cast<HESecurityLevel>(level)
+                  : kDefaultSecurityLevel),
+        "HE client context");
+  } catch (const std::exception& e) {
+    flatbuffers::wasm::SetError(std::string("HE context creation failed: ") +
+                                e.what());
+    return -1;
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_he_context_create_client_seeded_ex(uint32_t poly_degree,
+                                                uint32_t level,
+                                                const uint8_t* seed,
+                                                uint32_t seed_len) {
+  using namespace flatbuffers::he;
+  if (!seed || seed_len < 32) {
+    flatbuffers::wasm::SetError("Seed must be at least 32 bytes");
+    return -1;
+  }
+  try {
+    return StoreHEContext(
+        HEContext::CreateClientSeeded(
+            seed, seed_len,
+            poly_degree ? poly_degree : kDefaultPolyModulusDegree,
+            HEScheme::BFV,
+            level ? static_cast<HESecurityLevel>(level)
+                  : kDefaultSecurityLevel),
+        "Seeded HE client context");
+  } catch (const std::exception& e) {
+    flatbuffers::wasm::SetError(
+        std::string("Seeded HE context creation failed: ") + e.what());
+    return -1;
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_he_security_level(int32_t ctx_id) {
+  auto* ctx = FindHEContext(ctx_id);
+  return ctx ? static_cast<int32_t>(ctx->SecurityLevel()) : -1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+uint32_t wasm_he_poly_degree(int32_t ctx_id) {
+  auto* ctx = FindHEContext(ctx_id);
+  return ctx ? ctx->GetPolyModulusDegree() : 0;
+}
+
+// Writes up to max prime bit sizes (key-switching prime last); returns the
+// chain length, -1 without a context.
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_he_coeff_modulus_bits(int32_t ctx_id, int32_t* out, uint32_t max) {
+  auto* ctx = FindHEContext(ctx_id);
+  if (!ctx) return -1;
+  const auto bits = ctx->GetCoeffModulusBits();
+  for (size_t i = 0; out && i < bits.size() && i < max; ++i) out[i] = bits[i];
+  return static_cast<int32_t>(bits.size());
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_he_noise_budget(int32_t ctx_id, const uint8_t* ct,
+                             uint32_t ct_len) {
+  auto* ctx = FindHEContext(ctx_id);
+  return ctx ? ctx->NoiseBudgetBits(ct, ct_len) : -1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_he_flood_required_budget(int32_t ctx_id,
+                                      uint32_t statistical_bits) {
+  auto* ctx = FindHEContext(ctx_id);
+  return ctx ? ctx->FloodRequiredBudgetBits(statistical_bits) : -1;
+}
+
+// The HEError of the context's last encrypt/operation (0 = success).
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_he_last_error_code(int32_t ctx_id) {
+  auto* ctx = FindHEContext(ctx_id);
+  return ctx ? static_cast<int32_t>(ctx->LastError().error) : -1;
+}
+
+static const uint8_t* HEOutput(std::vector<uint8_t>&& bytes,
+                               const flatbuffers::he::HEContext& ctx,
+                               uint32_t* out_len) {
+  g_he_output = std::move(bytes);
+  if (g_he_output.empty()) {
+    // he_encryption.h is included inside this file's extern "C" block, so
+    // its free functions (HEErrorName) are not callable here; report the
+    // HEError value.
+    flatbuffers::wasm::SetError(
+        "HEError " + std::to_string(static_cast<int>(ctx.LastError().error)) +
+        ": " + ctx.LastError().message);
+    *out_len = 0;
+    return nullptr;
+  }
+  *out_len = static_cast<uint32_t>(g_he_output.size());
+  return g_he_output.data();
+}
+
+EMSCRIPTEN_KEEPALIVE
+const uint8_t* wasm_he_flood_noise(int32_t ctx_id, const uint8_t* ct,
+                                   uint32_t ct_len, uint32_t statistical_bits,
+                                   uint32_t* out_len) {
+  auto* ctx = FindHEContext(ctx_id);
+  if (!ctx) {
+    *out_len = 0;
+    return nullptr;
+  }
+  return HEOutput(ctx->FloodNoise(ct, ct_len, statistical_bits), *ctx, out_len);
+}
+
+EMSCRIPTEN_KEEPALIVE
+const uint8_t* wasm_he_encrypt_int64_vector(int32_t ctx_id,
+                                            const int64_t* values,
+                                            uint32_t count, uint32_t bound_bits,
+                                            uint32_t* out_len) {
+  auto* ctx = FindHEContext(ctx_id);
+  if (!ctx || (!values && count)) {
+    *out_len = 0;
+    return nullptr;
+  }
+  std::vector<int64_t> v(values, values + count);
+  return HEOutput(ctx->EncryptInt64Vector(v, bound_bits), *ctx, out_len);
+}
+
+// Writes up to max slots; returns the slot count, -1 on failure.
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_he_decrypt_int64_vector(int32_t ctx_id, const uint8_t* ct,
+                                     uint32_t ct_len, int64_t* out,
+                                     uint32_t max) {
+  auto* ctx = FindHEContext(ctx_id);
+  if (!ctx) return -1;
+  try {
+    const auto values = ctx->DecryptInt64Vector(ct, ct_len);
+    for (size_t i = 0; out && i < values.size() && i < max; ++i) {
+      out[i] = values[i];
+    }
+    return static_cast<int32_t>(values.size());
+  } catch (const std::exception& e) {
+    flatbuffers::wasm::SetError(std::string("Decryption failed: ") + e.what());
+    return -1;
+  }
+}
+
 #endif  // FLATBUFFERS_HE_USE_SEAL
 
 }  // extern "C"

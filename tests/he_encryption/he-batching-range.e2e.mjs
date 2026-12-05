@@ -6,13 +6,15 @@
 // (docs/source/homomorphic_encryption.md, "Batching and Range"):
 //   - large-integer round trips exact across the full range |v| <= 2^178 - 1;
 //   - fixed-point round trips exact (round(x s) / s) across the full range;
-//   - batched slots round trip slot by slot at n = 8192 and n = 16384;
-//   - slot-wise arithmetic exact at the 178-bit bound at both degrees;
+//   - batched slots round trip slot by slot on the default context
+//     (n = 16384, kPQ192) and at n = 16384 kPQ128;
+//   - slot-wise arithmetic exact at the 178-bit bound on both;
 //   - every value or result past the range refused with its named code, the
-//     same set at both degrees;
-//   - the coefficient modulus chain of each degree;
-//   - the noise budget after 1 to 4 multiplications at both degrees, every
-//     decryptable level exact, the registered minimum budgets met.
+//     same set on both (classical parameters included);
+//   - the post-quantum coefficient modulus chain of each context;
+//   - the noise budget after 1 to 4 multiplications on both and at
+//     n = 32768 kPQ192, every decryptable level exact, the registered
+//     minimum budgets met.
 //
 //   node tests/he_encryption/he-batching-range.e2e.mjs
 // HE_E2E_BUILD_DIR sets the build directory (default: a per-checkout
@@ -54,37 +56,43 @@ const abs = (v) => (v < 0n ? -v : v);
 const MAX_BITS = 178n;
 const LIMIT = 1n << MAX_BITS; // every slot satisfies |v| < 2^178
 
-// Registered parameters (docs/source/homomorphic_encryption.md).
+// Registered parameters (docs/source/homomorphic_encryption.md): the
+// post-quantum chains of #1627, keyed by "n/level".
+const PLAIN_16384 = '1152921504606584833,1152921504606683137,1152921504606748673';
 const CHAINS = {
-  8192: { coeff: [43, 43, 44, 44, 44], plain: '1152921504606683137,1152921504606748673,1152921504606830593' },
-  16384: { coeff: [48, 48, 48, 49, 49, 49, 49, 49, 49], plain: '1152921504606584833,1152921504606683137,1152921504606748673' },
+  '16384/kPQ192': { coeff: [56, 57, 57, 57, 57], plain: PLAIN_16384 },
+  '16384/kPQ128': { coeff: [48, 48, 48, 48, 48, 48, 48, 48], plain: PLAIN_16384 },
+  '32768/kPQ192': { coeff: [57, 57, 57, 57, 57, 57, 57, 57, 57, 57], plain: '1152921504597016577,1152921504598720513,1152921504606584833' },
 };
 // Registered minimum noise budgets (bits) after k multiplications; null = the
-// level is refused (kNoiseBudgetExhausted). Measured 2026-11-06: 8192 fresh
-// 106, then 34, 0; 16384 fresh 320, then 247, 173, 99, 25 (squaring) and 248,
-// 175, 102, 29 (fresh factors).
+// level is refused (kNoiseBudgetExhausted). Measured 2026-12-04 (#1627):
+// 16384/kPQ192 fresh 159, then 85, 11 (squaring) and 85, 13 (fresh factors);
+// 16384/kPQ128 fresh 267, then 194, 120, 46 and 194, 122, 49; 32768/kPQ192
+// fresh 444, then 369, 295, 220, 145 and 370, 296, 222, 148.
 const DEPTH_MIN = {
-  8192: { fresh: 100, levels: [30, null, null, null] },
-  16384: { fresh: 310, levels: [240, 165, 90, 18] },
+  '16384/kPQ192': { fresh: 152, levels: [78, 5, null, null] },
+  '16384/kPQ128': { fresh: 260, levels: [187, 113, 40, null] },
+  '32768/kPQ192': { fresh: 437, levels: [362, 288, 213, 138] },
 };
 
-function checkParameters(section, n) {
-  check(section.polyModulusDegree === n, `n ${n}: polyModulusDegree ${section.polyModulusDegree}`);
-  check(section.slotCount === n, `n ${n}: slotCount ${section.slotCount}`);
-  check(JSON.stringify(section.coeffModulusBits) === JSON.stringify(CHAINS[n].coeff),
-    `n ${n}: coefficient modulus chain ${section.coeffModulusBits} (registered ${CHAINS[n].coeff})`);
+function checkParameters(section, key) {
+  const n = Number(key.split('/')[0]);
+  check(`${section.polyModulusDegree}/${section.securityLevel}` === key, `${key}: context ${section.polyModulusDegree}/${section.securityLevel}`);
+  check(section.slotCount === undefined || section.slotCount === n, `${key}: slotCount ${section.slotCount}`);
+  check(JSON.stringify(section.coeffModulusBits) === JSON.stringify(CHAINS[key].coeff),
+    `${key}: coefficient modulus chain ${section.coeffModulusBits} (registered ${CHAINS[key].coeff})`);
   const moduli = section.plainModuli.map(big);
   const T = moduli.reduce((a, b) => a * b, 1n);
-  check(moduli.length === 3 && moduli.every((t) => t < 1n << 60n && t >= 1n << 59n), `n ${n}: three 60-bit moduli`);
-  check(moduli.join(',') === CHAINS[n].plain, `n ${n}: moduli ${moduli}`);
+  check(moduli.length === 3 && moduli.every((t) => t < 1n << 60n && t >= 1n << 59n), `${key}: three 60-bit moduli`);
+  if (CHAINS[key].plain) check(moduli.join(',') === CHAINS[key].plain, `${key}: moduli ${moduli}`);
   check(T > (1n << 179n), `n ${n}: T above 2^179`);
   check(LIMIT <= (T - 1n) / 2n, `n ${n}: range 2^178 fits in (T-1)/2`);
   return T;
 }
 
-const T8192 = checkParameters(report, 8192);
+const TBase = checkParameters(report, '16384/kPQ192');
 check(report.maxBoundBits === 178, `maxBoundBits ${report.maxBoundBits}`);
-check(T8192 === 1532495540865518635130821056977027158796330141975560193n, `T ${T8192}`);
+check(TBase === 1532495540865191964058577030327937992314109603578642433n, `T ${TBase}`);
 
 // Round trips.
 let roundTrips = 0;
@@ -113,7 +121,7 @@ function checkSlots(section, n) {
   check(slotsIn.every((v) => abs(v) < LIMIT), `n ${n}: slot values inside the range`);
   check(slotsIn.includes(LIMIT - 1n) && slotsIn.includes(-(LIMIT - 1n)), `n ${n}: slots hold both bounds`);
 }
-checkSlots(report, 8192);
+checkSlots(report, 16384);
 same('int64 slots', report.int64Slots.in.map(big), report.int64Slots.out.map(big));
 check(report.int64Slots.in.includes('-9223372036854775808') && report.int64Slots.in.includes('9223372036854775807'), 'int64 slots hold both int64 bounds');
 
@@ -149,7 +157,7 @@ function checkArithmetic(a, n) {
     same('add plain', A.map((x) => x + P), a.addPlain.map(big));
   }
 }
-checkArithmetic(report.arithmetic, 8192);
+checkArithmetic(report.arithmetic, 16384);
 
 // Refusals: the same set at both degrees.
 const expectedRefusals = {
@@ -169,7 +177,8 @@ const expectedRefusals = {
   'fixed point scale 3': 'kInvalidScale',
   'n + 1 values': 'kTooManyValues',
   'poly modulus degree 4096': 'kInvalidContext',
-  'poly modulus degree 32768': 'kInvalidContext',
+  'poly modulus degree 65536': 'kInvalidContext',
+  'classical security level': 'kInvalidContext',
   'wasi value above its declared bound': 'kOutOfRange',
 };
 let refusalsMatched = 0;
@@ -181,27 +190,29 @@ function checkRefusals(list, n) {
     else failures.push(`n ${n}: refusal "${name}": ${refusals[name]} (expected ${code})`);
   }
 }
-checkRefusals(report.refusals, 8192);
+checkRefusals(report.refusals, 16384);
 
-// n = 16384: chain, round trip, arithmetic, refusals.
-const s16 = report.n16384;
-check(s16 && !s16.error, `n 16384: ${s16 && s16.error}`);
-if (s16 && !s16.error) {
-  checkParameters(s16, 16384);
-  checkSlots(s16, 16384);
-  checkArithmetic(s16.arithmetic, 16384);
-  checkRefusals(s16.refusals, 16384);
+// n = 16384 kPQ128: chain, round trip, arithmetic, refusals.
+const s2 = report.second;
+check(s2 && !s2.error, `16384/kPQ128: ${s2 && s2.error}`);
+if (s2 && !s2.error) {
+  checkParameters(s2, '16384/kPQ128');
+  checkSlots(s2, 16384);
+  checkArithmetic(s2.arithmetic, 16384);
+  checkRefusals(s2.refusals, 16384);
 }
 
 // Noise budget by multiplicative depth.
 const depthTable = {};
 for (const d of report.depth || []) {
   const n = d.polyModulusDegree;
-  const min = DEPTH_MIN[n];
-  check(!!min, `depth: unregistered degree ${n}`);
+  const key = `${n}/${d.securityLevel}`;
+  const min = DEPTH_MIN[key];
+  check(!!min, `depth: unregistered context ${key}`);
   if (!min) continue;
+  checkParameters(d, key);
   const row = { fresh: d.squaring.freshNoiseBudgetBits, squaring: [], freshFactors: [] };
-  depthTable[n] = row;
+  depthTable[key] = row;
   check(d.squaring.freshNoiseBudgetBits >= min.fresh && d.fresh.freshNoiseBudgetBits >= min.fresh,
     `n ${n}: fresh noise budget ${d.squaring.freshNoiseBudgetBits}, ${d.fresh.freshNoiseBudgetBits} (registered minimum ${min.fresh})`);
   const a = d.squaring.a.map(big);
@@ -236,7 +247,7 @@ for (const d of report.depth || []) {
     }
   }
 }
-check(depthTable[8192] && depthTable[16384], 'depth measured at both degrees');
+check(Object.keys(DEPTH_MIN).every((k) => depthTable[k]), `depth measured on ${Object.keys(DEPTH_MIN).join(', ')}`);
 
 const summary = {
   verdict: failures.length ? 'FAIL' : 'PASS',
@@ -245,9 +256,9 @@ const summary = {
   refusals: Object.keys(expectedRefusals).length * 2,
   refusalsMatched,
   range: '|v| <= 2^178 - 1',
-  coeffModulusBits: { 8192: report.coeffModulusBits, 16384: s16 && s16.coeffModulusBits },
+  coeffModulusBits: { '16384/kPQ192': report.coeffModulusBits, '16384/kPQ128': s2 && s2.coeffModulusBits },
   noiseBudgetBitsByDepth: depthTable,
-  measured: { 8192: report.measured, 16384: s16 && s16.measured },
+  measured: { '16384/kPQ192': report.measured, '16384/kPQ128': s2 && s2.measured },
   failures: failures.slice(0, 40),
 };
 process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);

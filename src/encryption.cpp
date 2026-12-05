@@ -19,25 +19,57 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 
 #ifdef FLATBUFFERS_USE_CRYPTOPP
 // Crypto++ headers
 #include <cryptopp/aes.h>
-#include <cryptopp/modes.h>
-#include <cryptopp/hkdf.h>
-#include <cryptopp/sha.h>
-#include <cryptopp/hmac.h>
-#include <cryptopp/xed25519.h>
 #include <cryptopp/eccrypto.h>
+#include <cryptopp/filters.h>
+#include <cryptopp/gcm.h>
+#include <cryptopp/hkdf.h>
+#include <cryptopp/hmac.h>
+#include <cryptopp/modes.h>
+#include <cryptopp/nbtheory.h>
 #include <cryptopp/oids.h>
 #include <cryptopp/osrng.h>
-#include <cryptopp/filters.h>
-#include <cryptopp/nbtheory.h>
+#include <cryptopp/sha.h>
+#include <cryptopp/sha3.h>
+#include <cryptopp/shake.h>
+#include <cryptopp/xed25519.h>
+
+// FIPS 203 ML-KEM from mlkem-native v1.0.0 (CMake/MlkemNative.cmake,
+// src/mlkem_native_all.c). Each returns 0 on success.
+extern "C" {
+int fb_mlkem768_keypair_derand(uint8_t* pk, uint8_t* sk, const uint8_t* coins);
+int fb_mlkem768_enc_derand(uint8_t* ct, uint8_t* ss, const uint8_t* pk,
+                           const uint8_t* coins);
+int fb_mlkem768_dec(uint8_t* ss, const uint8_t* ct, const uint8_t* sk);
+int fb_mlkem1024_keypair_derand(uint8_t* pk, uint8_t* sk, const uint8_t* coins);
+int fb_mlkem1024_enc_derand(uint8_t* ct, uint8_t* ss, const uint8_t* pk,
+                            const uint8_t* coins);
+int fb_mlkem1024_dec(uint8_t* ss, const uint8_t* ct, const uint8_t* sk);
+}
 #endif
 
 namespace flatbuffers {
+
+namespace internal {
+
+// Post-quantum key exchange helpers. Each backend below defines them; they are
+// used only in this file, and are declared here so every definition has a
+// previous declaration (-Wmissing-declarations).
+bool RandomBytes(uint8_t* out, size_t size);
+bool X25519PublicFromPrivate(const uint8_t* private_key, uint8_t* public_key);
+bool MlKemPublicKeyFromSeed(int level, const uint8_t* seed, uint8_t* public_key);
+bool MlKemEncapsulate(int level, const uint8_t* public_key, const uint8_t* coins,
+                      uint8_t* ciphertext, uint8_t* shared_secret);
+bool MlKemDecapsulate(int level, const uint8_t* seed, const uint8_t* ciphertext,
+                      uint8_t* shared_secret);
+
+}  // namespace internal
 
 // =============================================================================
 // Secure Memory Clearing (VULN-NEW-002 fix)
@@ -827,6 +859,142 @@ bool Ed25519Verify(
 bool EnableFIPSMode() { return false; }
 bool IsFIPSMode() { return false; }
 
+// =============================================================================
+// SDS ENC 1.0.3 primitives: SHA3, SHAKE256, HKDF-SHA384, AES-256-GCM, ML-KEM
+// =============================================================================
+
+bool Sha3_256Hash(const uint8_t* data, size_t size, uint8_t* hash) {
+  if ((!data && size) || !hash) return false;
+  CryptoPP::SHA3_256 sha3;
+  sha3.CalculateDigest(hash, data, size);
+  return true;
+}
+
+bool Shake256(const uint8_t* data, size_t size, uint8_t* out, size_t out_size) {
+  if ((!data && size) || !out || out_size == 0) return false;
+  CryptoPP::SHAKE256 shake(static_cast<unsigned int>(out_size));
+  shake.Update(data, size);
+  shake.TruncatedFinal(out, out_size);
+  return true;
+}
+
+bool HKDFSha384(const uint8_t* ikm, size_t ikm_size, const uint8_t* salt,
+                size_t salt_size, const uint8_t* info, size_t info_size,
+                uint8_t* okm, size_t okm_size) {
+  if (!ikm || !okm || okm_size == 0 || okm_size > 255 * kSha384Size) {
+    return false;
+  }
+  CryptoPP::HKDF<CryptoPP::SHA384> hkdf;
+  hkdf.DeriveKey(okm, okm_size, ikm, ikm_size, salt, salt_size, info,
+                 info_size);
+  return true;
+}
+
+bool AesGcmEncrypt(const uint8_t* key, const uint8_t* nonce, const uint8_t* aad,
+                   size_t aad_size, uint8_t* data, size_t size, uint8_t* tag) {
+  if (!key || !nonce || !tag || (!data && size) || (!aad && aad_size)) {
+    return false;
+  }
+  try {
+    CryptoPP::GCM<CryptoPP::AES>::Encryption enc;
+    enc.SetKeyWithIV(key, kEncryptionKeySize, nonce, kAESGCMNonceSize);
+    enc.EncryptAndAuthenticate(data, tag, kAESGCMTagSize, nonce,
+                               kAESGCMNonceSize, aad, aad_size, data, size);
+    return true;
+  } catch (const CryptoPP::Exception&) {
+    return false;
+  }
+}
+
+bool AesGcmDecrypt(const uint8_t* key, const uint8_t* nonce, const uint8_t* aad,
+                   size_t aad_size, uint8_t* data, size_t size,
+                   const uint8_t* tag) {
+  if (!key || !nonce || !tag || (!data && size) || (!aad && aad_size)) {
+    return false;
+  }
+  try {
+    SecureVector<uint8_t> plain(size);
+    CryptoPP::GCM<CryptoPP::AES>::Decryption dec;
+    dec.SetKeyWithIV(key, kEncryptionKeySize, nonce, kAESGCMNonceSize);
+    if (!dec.DecryptAndVerify(plain.get(), tag, kAESGCMTagSize, nonce,
+                              kAESGCMNonceSize, aad, aad_size, data, size)) {
+      return false;
+    }
+    if (size) memcpy(data, plain.get(), size);
+    return true;
+  } catch (const CryptoPP::Exception&) {
+    return false;
+  }
+}
+
+namespace internal {
+
+bool RandomBytes(uint8_t* out, size_t size) {
+  if (!out) return false;
+  GetGlobalRNG().GenerateBlock(out, size);
+  return true;
+}
+
+bool X25519PublicFromPrivate(const uint8_t* private_key, uint8_t* public_key) {
+  if (!private_key || !public_key) return false;
+  CryptoPP::x25519 x25519;
+  x25519.GeneratePublicKey(GetGlobalRNG(), private_key, public_key);
+  return true;
+}
+
+// ML-KEM expanded decapsulation-key sizes (FIPS 203 table 3).
+constexpr size_t kMLKEM768DecapsulationKeySize = 2400;
+constexpr size_t kMLKEM1024DecapsulationKeySize = 3168;
+
+bool MlKemPublicKeyFromSeed(int level, const uint8_t* seed,
+                            uint8_t* public_key) {
+  if (!seed || !public_key) return false;
+  if (level == 768) {
+    SecureVector<uint8_t> sk(kMLKEM768DecapsulationKeySize);
+    return fb_mlkem768_keypair_derand(public_key, sk.get(), seed) == 0;
+  }
+  if (level == 1024) {
+    SecureVector<uint8_t> sk(kMLKEM1024DecapsulationKeySize);
+    return fb_mlkem1024_keypair_derand(public_key, sk.get(), seed) == 0;
+  }
+  return false;
+}
+
+bool MlKemEncapsulate(int level, const uint8_t* public_key,
+                      const uint8_t* message, uint8_t* ciphertext,
+                      uint8_t* shared_secret) {
+  if (!public_key || !message || !ciphertext || !shared_secret) return false;
+  if (level == 768) {
+    return fb_mlkem768_enc_derand(ciphertext, shared_secret, public_key,
+                                  message) == 0;
+  }
+  if (level == 1024) {
+    return fb_mlkem1024_enc_derand(ciphertext, shared_secret, public_key,
+                                   message) == 0;
+  }
+  return false;
+}
+
+bool MlKemDecapsulate(int level, const uint8_t* seed, const uint8_t* ciphertext,
+                      uint8_t* shared_secret) {
+  if (!seed || !ciphertext || !shared_secret) return false;
+  if (level == 768) {
+    std::vector<uint8_t> pk(kMLKEM768PublicKeySize);
+    SecureVector<uint8_t> sk(kMLKEM768DecapsulationKeySize);
+    return fb_mlkem768_keypair_derand(pk.data(), sk.get(), seed) == 0 &&
+           fb_mlkem768_dec(shared_secret, ciphertext, sk.get()) == 0;
+  }
+  if (level == 1024) {
+    std::vector<uint8_t> pk(kMLKEM1024PublicKeySize);
+    SecureVector<uint8_t> sk(kMLKEM1024DecapsulationKeySize);
+    return fb_mlkem1024_keypair_derand(pk.data(), sk.get(), seed) == 0 &&
+           fb_mlkem1024_dec(shared_secret, ciphertext, sk.get()) == 0;
+  }
+  return false;
+}
+
+}  // namespace internal
+
 #elif defined(FLATBUFFERS_USE_OPENSSL)
 
 // =============================================================================
@@ -1397,6 +1565,10 @@ KeyPair GenerateKeyPair(KeyExchangeAlgorithm algorithm) {
     case KeyExchangeAlgorithm::Secp256k1: return Secp256k1GenerateKeyPair();
     case KeyExchangeAlgorithm::P256: return P256GenerateKeyPair();
     case KeyExchangeAlgorithm::P384: return P384GenerateKeyPair();
+    case KeyExchangeAlgorithm::X25519_MLKEM768:
+    case KeyExchangeAlgorithm::MLKEM768:
+    case KeyExchangeAlgorithm::MLKEM1024:
+      return KemGenerateKeyPair(algorithm);
     default: return {};
   }
 }
@@ -1482,6 +1654,237 @@ bool Verify(SignatureAlgorithm algorithm,
     default: return false;
   }
 }
+
+// =============================================================================
+// SDS ENC 1.0.3 primitives (OpenSSL 3.5): SHA3, SHAKE256, HKDF-SHA384,
+// AES-256-GCM, and OpenSSL's FIPS 203 ML-KEM
+// =============================================================================
+
+static bool DigestOneShot(const EVP_MD* md, const uint8_t* data, size_t size,
+                          uint8_t* out, size_t out_size, bool xof) {
+  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+  if (!ctx) return false;
+  bool ok = EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
+            EVP_DigestUpdate(ctx, data, size) == 1;
+  if (ok) {
+    if (xof) {
+      ok = EVP_DigestFinalXOF(ctx, out, out_size) == 1;
+    } else {
+      unsigned int len = 0;
+      ok = EVP_DigestFinal_ex(ctx, out, &len) == 1 && len == out_size;
+    }
+  }
+  EVP_MD_CTX_free(ctx);
+  return ok;
+}
+
+bool Sha3_256Hash(const uint8_t* data, size_t size, uint8_t* hash) {
+  if ((!data && size) || !hash) return false;
+  return DigestOneShot(EVP_sha3_256(), data, size, hash, kSha3_256Size, false);
+}
+
+bool Shake256(const uint8_t* data, size_t size, uint8_t* out, size_t out_size) {
+  if ((!data && size) || !out || out_size == 0) return false;
+  return DigestOneShot(EVP_shake256(), data, size, out, out_size, true);
+}
+
+bool HKDFSha384(const uint8_t* ikm, size_t ikm_size, const uint8_t* salt,
+                size_t salt_size, const uint8_t* info, size_t info_size,
+                uint8_t* okm, size_t okm_size) {
+  if (!ikm || !okm || okm_size == 0 || okm_size > 255 * kSha384Size) {
+    return false;
+  }
+  EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, nullptr);
+  if (!pctx) return false;
+  bool ok =
+      EVP_PKEY_derive_init(pctx) > 0 &&
+      EVP_PKEY_CTX_set_hkdf_md(pctx, EVP_sha384()) > 0 &&
+      EVP_PKEY_CTX_set1_hkdf_key(pctx, ikm, static_cast<int>(ikm_size)) > 0;
+  if (ok && salt && salt_size > 0) {
+    ok = EVP_PKEY_CTX_set1_hkdf_salt(pctx, salt, static_cast<int>(salt_size)) >
+         0;
+  }
+  if (ok && info && info_size > 0) {
+    ok = EVP_PKEY_CTX_add1_hkdf_info(pctx, info, static_cast<int>(info_size)) >
+         0;
+  }
+  size_t outlen = okm_size;
+  ok = ok && EVP_PKEY_derive(pctx, okm, &outlen) > 0 && outlen == okm_size;
+  EVP_PKEY_CTX_free(pctx);
+  return ok;
+}
+
+static bool AesGcm(bool encrypt, const uint8_t* key, const uint8_t* nonce,
+                   const uint8_t* aad, size_t aad_size, uint8_t* data,
+                   size_t size, uint8_t* tag) {
+  if (!key || !nonce || !tag || (!data && size) || (!aad && aad_size)) {
+    return false;
+  }
+  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) return false;
+  std::vector<uint8_t> out(size);
+  int len = 0;
+  bool ok =
+      (encrypt ? EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr,
+                                    nullptr)
+               : EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr,
+                                    nullptr)) == 1 &&
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN,
+                          static_cast<int>(kAESGCMNonceSize), nullptr) == 1 &&
+      (encrypt ? EVP_EncryptInit_ex(ctx, nullptr, nullptr, key, nonce)
+               : EVP_DecryptInit_ex(ctx, nullptr, nullptr, key, nonce)) == 1;
+  if (ok && aad_size) {
+    ok = (encrypt ? EVP_EncryptUpdate(ctx, nullptr, &len, aad,
+                                      static_cast<int>(aad_size))
+                  : EVP_DecryptUpdate(ctx, nullptr, &len, aad,
+                                      static_cast<int>(aad_size))) == 1;
+  }
+  if (ok && size) {
+    ok = (encrypt ? EVP_EncryptUpdate(ctx, out.data(), &len, data,
+                                      static_cast<int>(size))
+                  : EVP_DecryptUpdate(ctx, out.data(), &len, data,
+                                      static_cast<int>(size))) == 1;
+  }
+  if (ok && !encrypt) {
+    ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG,
+                             static_cast<int>(kAESGCMTagSize), tag) == 1;
+  }
+  int final_len = 0;
+  if (ok) {
+    ok =
+        (encrypt ? EVP_EncryptFinal_ex(ctx, out.data() + len, &final_len)
+                 : EVP_DecryptFinal_ex(ctx, out.data() + len, &final_len)) == 1;
+  }
+  if (ok && encrypt) {
+    ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG,
+                             static_cast<int>(kAESGCMTagSize), tag) == 1;
+  }
+  EVP_CIPHER_CTX_free(ctx);
+  if (ok && size) memcpy(data, out.data(), size);
+  SecureClearVector(out);
+  return ok;
+}
+
+bool AesGcmEncrypt(const uint8_t* key, const uint8_t* nonce, const uint8_t* aad,
+                   size_t aad_size, uint8_t* data, size_t size, uint8_t* tag) {
+  return AesGcm(true, key, nonce, aad, aad_size, data, size, tag);
+}
+
+bool AesGcmDecrypt(const uint8_t* key, const uint8_t* nonce, const uint8_t* aad,
+                   size_t aad_size, uint8_t* data, size_t size,
+                   const uint8_t* tag) {
+  uint8_t t[kAESGCMTagSize];
+  if (!tag) return false;
+  memcpy(t, tag, kAESGCMTagSize);
+  return AesGcm(false, key, nonce, aad, aad_size, data, size, t);
+}
+
+namespace internal {
+
+bool RandomBytes(uint8_t* out, size_t size) {
+  if (!out) return false;
+  return size == 0 || RAND_bytes(out, static_cast<int>(size)) == 1;
+}
+
+bool X25519PublicFromPrivate(const uint8_t* private_key, uint8_t* public_key) {
+  if (!private_key || !public_key) return false;
+  EVP_PKEY* priv = EVP_PKEY_new_raw_private_key(
+      EVP_PKEY_X25519, nullptr, private_key, kX25519PrivateKeySize);
+  if (!priv) return false;
+  size_t len = kX25519PublicKeySize;
+  const bool ok = EVP_PKEY_get_raw_public_key(priv, public_key, &len) == 1 &&
+                  len == kX25519PublicKeySize;
+  EVP_PKEY_free(priv);
+  return ok;
+}
+
+static const char* MlKemName(int level) {
+  return level == 768 ? "ML-KEM-768" : level == 1024 ? "ML-KEM-1024" : nullptr;
+}
+
+// The ML-KEM key of a 64-byte seed d || z (OSSL_PKEY_PARAM_ML_KEM_SEED).
+static EVP_PKEY* MlKemKeyFromSeed(int level, const uint8_t* seed) {
+  const char* name = MlKemName(level);
+  if (!name || !seed) return nullptr;
+  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, name, nullptr);
+  if (!ctx) return nullptr;
+  EVP_PKEY* pkey = nullptr;
+  OSSL_PARAM params[] = {OSSL_PARAM_construct_octet_string(
+                             OSSL_PKEY_PARAM_ML_KEM_SEED,
+                             const_cast<uint8_t*>(seed), kMLKEMSeedSize),
+                         OSSL_PARAM_construct_end()};
+  if (EVP_PKEY_keygen_init(ctx) <= 0 ||
+      EVP_PKEY_CTX_set_params(ctx, params) <= 0 ||
+      EVP_PKEY_generate(ctx, &pkey) <= 0) {
+    pkey = nullptr;
+  }
+  EVP_PKEY_CTX_free(ctx);
+  return pkey;
+}
+
+bool MlKemPublicKeyFromSeed(int level, const uint8_t* seed,
+                            uint8_t* public_key) {
+  if (!public_key) return false;
+  EVP_PKEY* pkey = MlKemKeyFromSeed(level, seed);
+  if (!pkey) return false;
+  const size_t expected =
+      level == 768 ? kMLKEM768PublicKeySize : kMLKEM1024PublicKeySize;
+  size_t len = expected;
+  const bool ok = EVP_PKEY_get_raw_public_key(pkey, public_key, &len) == 1 &&
+                  len == expected;
+  EVP_PKEY_free(pkey);
+  return ok;
+}
+
+bool MlKemEncapsulate(int level, const uint8_t* public_key,
+                      const uint8_t* message, uint8_t* ciphertext,
+                      uint8_t* shared_secret) {
+  const char* name = MlKemName(level);
+  if (!name || !public_key || !message || !ciphertext || !shared_secret) {
+    return false;
+  }
+  const size_t pk_size =
+      level == 768 ? kMLKEM768PublicKeySize : kMLKEM1024PublicKeySize;
+  const size_t ct_size =
+      level == 768 ? kMLKEM768CiphertextSize : kMLKEM1024CiphertextSize;
+  EVP_PKEY* pkey = EVP_PKEY_new_raw_public_key_ex(nullptr, name, nullptr,
+                                                  public_key, pk_size);
+  if (!pkey) return false;
+  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+  // OSSL_KEM_PARAM_IKME: the FIPS 203 encapsulation message m.
+  OSSL_PARAM params[] = {OSSL_PARAM_construct_octet_string(
+                             OSSL_KEM_PARAM_IKME, const_cast<uint8_t*>(message),
+                             kMLKEMEncapsulationRandomSize),
+                         OSSL_PARAM_construct_end()};
+  size_t ct_len = ct_size, ss_len = kMLKEMSharedSecretSize;
+  const bool ok = ctx && EVP_PKEY_encapsulate_init(ctx, params) > 0 &&
+                  EVP_PKEY_encapsulate(ctx, ciphertext, &ct_len, shared_secret,
+                                       &ss_len) > 0 &&
+                  ct_len == ct_size && ss_len == kMLKEMSharedSecretSize;
+  EVP_PKEY_CTX_free(ctx);
+  EVP_PKEY_free(pkey);
+  return ok;
+}
+
+bool MlKemDecapsulate(int level, const uint8_t* seed, const uint8_t* ciphertext,
+                      uint8_t* shared_secret) {
+  if (!ciphertext || !shared_secret) return false;
+  EVP_PKEY* pkey = MlKemKeyFromSeed(level, seed);
+  if (!pkey) return false;
+  const size_t ct_size =
+      level == 768 ? kMLKEM768CiphertextSize : kMLKEM1024CiphertextSize;
+  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+  size_t ss_len = kMLKEMSharedSecretSize;
+  const bool ok = ctx && EVP_PKEY_decapsulate_init(ctx, nullptr) > 0 &&
+                  EVP_PKEY_decapsulate(ctx, shared_secret, &ss_len, ciphertext,
+                                       ct_size) > 0 &&
+                  ss_len == kMLKEMSharedSecretSize;
+  EVP_PKEY_CTX_free(ctx);
+  EVP_PKEY_free(pkey);
+  return ok;
+}
+
+}  // namespace internal
 
 #else  // !FLATBUFFERS_USE_CRYPTOPP && !FLATBUFFERS_USE_OPENSSL
 
@@ -2045,6 +2448,58 @@ bool Ed25519Verify(const uint8_t*, const uint8_t*, size_t, const uint8_t*) {
 bool EnableFIPSMode() { return false; }
 bool IsFIPSMode() { return false; }
 
+// SDS ENC 1.0.3 primitives: none in this backend (no SHA-3, GCM or ML-KEM).
+bool Sha3_256Hash(const uint8_t*, size_t, uint8_t*) {
+  RefuseFallback("SHA3-256");
+  return false;
+}
+
+bool Shake256(const uint8_t*, size_t, uint8_t*, size_t) {
+  RefuseFallback("SHAKE256");
+  return false;
+}
+
+bool HKDFSha384(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*,
+                size_t, uint8_t*, size_t) {
+  RefuseFallback("HKDF-SHA384");
+  return false;
+}
+
+bool AesGcmEncrypt(const uint8_t*, const uint8_t*, const uint8_t*, size_t,
+                   uint8_t*, size_t, uint8_t*) {
+  RefuseFallback("AES-256-GCM");
+  return false;
+}
+
+bool AesGcmDecrypt(const uint8_t*, const uint8_t*, const uint8_t*, size_t,
+                   uint8_t*, size_t, const uint8_t*) {
+  RefuseFallback("AES-256-GCM");
+  return false;
+}
+
+namespace internal {
+bool RandomBytes(uint8_t*, size_t) {
+  RefuseFallback("Random number generation");
+  return false;
+}
+bool X25519PublicFromPrivate(const uint8_t*, uint8_t*) {
+  RefuseFallback("X25519");
+  return false;
+}
+bool MlKemPublicKeyFromSeed(int, const uint8_t*, uint8_t*) {
+  RefuseFallback("ML-KEM");
+  return false;
+}
+bool MlKemEncapsulate(int, const uint8_t*, const uint8_t*, uint8_t*, uint8_t*) {
+  RefuseFallback("ML-KEM");
+  return false;
+}
+bool MlKemDecapsulate(int, const uint8_t*, const uint8_t*, uint8_t*) {
+  RefuseFallback("ML-KEM");
+  return false;
+}
+}  // namespace internal
+
 #endif  // FLATBUFFERS_USE_CRYPTOPP
 
 // =============================================================================
@@ -2063,6 +2518,10 @@ KeyPair GenerateKeyPair(KeyExchangeAlgorithm algorithm) {
       return P256GenerateKeyPair();
     case KeyExchangeAlgorithm::P384:
       return P384GenerateKeyPair();
+    case KeyExchangeAlgorithm::X25519_MLKEM768:
+    case KeyExchangeAlgorithm::MLKEM768:
+    case KeyExchangeAlgorithm::MLKEM1024:
+      return KemGenerateKeyPair(algorithm);
     default:
       return KeyPair{};
   }
@@ -2125,6 +2584,312 @@ bool Verify(
 }
 
 #endif  // !FLATBUFFERS_USE_OPENSSL
+
+// =============================================================================
+// Post-quantum KEMs, ENC KDFs and authenticated buffers (every backend; the
+// fallback backend refuses through its primitives)
+// =============================================================================
+
+namespace {
+
+int MlKemLevel(KeyExchangeAlgorithm algorithm) {
+  switch (algorithm) {
+    case KeyExchangeAlgorithm::X25519_MLKEM768:
+    case KeyExchangeAlgorithm::MLKEM768:
+      return 768;
+    case KeyExchangeAlgorithm::MLKEM1024:
+      return 1024;
+    default:
+      return 0;
+  }
+}
+
+size_t MlKemPublicKeySize(int level) {
+  return level == 768 ? kMLKEM768PublicKeySize : kMLKEM1024PublicKeySize;
+}
+
+size_t MlKemCiphertextSize(int level) {
+  return level == 768 ? kMLKEM768CiphertextSize : kMLKEM1024CiphertextSize;
+}
+
+// X-Wing seed -> ML-KEM-768 seed (64) || X25519 private key (32), as Go 1.26
+// crypto/hpke hybridKEM.NewPrivateKey (one SHAKE256 stream; an X25519 seed is
+// never rejected, so the stream is read exactly once).
+bool ExpandXWingSeed(const uint8_t* seed, uint8_t* mlkem_seed,
+                     uint8_t* x25519_private) {
+  uint8_t expanded[kMLKEMSeedSize + kX25519PrivateKeySize];
+  if (!Shake256(seed, kX25519MLKEM768SeedSize, expanded, sizeof(expanded))) {
+    return false;
+  }
+  memcpy(mlkem_seed, expanded, kMLKEMSeedSize);
+  memcpy(x25519_private, expanded + kMLKEMSeedSize, kX25519PrivateKeySize);
+  SecureClear(expanded, sizeof(expanded));
+  return true;
+}
+
+EncryptionResult KemFail(const std::string& message) {
+  return EncryptionResult::Error(EncryptionError::kCryptoError, message);
+}
+
+}  // namespace
+
+bool IsKemAlgorithm(KeyExchangeAlgorithm algorithm) {
+  return MlKemLevel(algorithm) != 0;
+}
+
+size_t KemPrivateKeySize(KeyExchangeAlgorithm algorithm) {
+  if (algorithm == KeyExchangeAlgorithm::X25519_MLKEM768) {
+    return kX25519MLKEM768SeedSize;
+  }
+  return IsKemAlgorithm(algorithm) ? kMLKEMSeedSize : 0;
+}
+
+size_t KemPublicKeySize(KeyExchangeAlgorithm algorithm) {
+  if (algorithm == KeyExchangeAlgorithm::X25519_MLKEM768) {
+    return kX25519MLKEM768PublicKeySize;
+  }
+  const int level = MlKemLevel(algorithm);
+  return level ? MlKemPublicKeySize(level) : 0;
+}
+
+size_t KemCiphertextSize(KeyExchangeAlgorithm algorithm) {
+  const int level = MlKemLevel(algorithm);
+  return level ? MlKemCiphertextSize(level) : 0;
+}
+
+size_t KemEncapsulationRandomSize(KeyExchangeAlgorithm algorithm) {
+  if (algorithm == KeyExchangeAlgorithm::X25519_MLKEM768) {
+    return kX25519MLKEM768EncapsulationRandomSize;
+  }
+  return IsKemAlgorithm(algorithm) ? kMLKEMEncapsulationRandomSize : 0;
+}
+
+KeyPair KemKeyPairFromSeed(KeyExchangeAlgorithm algorithm, const uint8_t* seed,
+                           size_t seed_size) {
+  KeyPair kp;
+  const int level = MlKemLevel(algorithm);
+  if (!level || !seed || seed_size != KemPrivateKeySize(algorithm)) return kp;
+  std::vector<uint8_t> public_key(KemPublicKeySize(algorithm));
+  if (algorithm == KeyExchangeAlgorithm::X25519_MLKEM768) {
+    uint8_t mlkem_seed[kMLKEMSeedSize];
+    uint8_t x25519_private[kX25519PrivateKeySize];
+    const bool ok =
+        ExpandXWingSeed(seed, mlkem_seed, x25519_private) &&
+        internal::X25519PublicFromPrivate(x25519_private, public_key.data()) &&
+        internal::MlKemPublicKeyFromSeed(
+            768, mlkem_seed, public_key.data() + kX25519PublicKeySize);
+    SecureClear(mlkem_seed, sizeof(mlkem_seed));
+    SecureClear(x25519_private, sizeof(x25519_private));
+    if (!ok) return kp;
+  } else if (!internal::MlKemPublicKeyFromSeed(level, seed,
+                                               public_key.data())) {
+    return kp;
+  }
+  kp.private_key.assign(seed, seed + seed_size);
+  kp.public_key = std::move(public_key);
+  return kp;
+}
+
+KeyPair KemGenerateKeyPair(KeyExchangeAlgorithm algorithm) {
+  const size_t size = KemPrivateKeySize(algorithm);
+  if (!size) return KeyPair{};
+  std::vector<uint8_t> seed(size);
+  if (!internal::RandomBytes(seed.data(), size)) return KeyPair{};
+  KeyPair kp = KemKeyPairFromSeed(algorithm, seed.data(), size);
+  SecureClear(seed.data(), size);
+  return kp;
+}
+
+bool XWingCombiner(const uint8_t* ss_mlkem, const uint8_t* ss_x25519,
+                   const uint8_t* ct_x25519, const uint8_t* pk_x25519,
+                   uint8_t* shared_secret) {
+  if (!ss_mlkem || !ss_x25519 || !ct_x25519 || !pk_x25519 || !shared_secret) {
+    return false;
+  }
+  uint8_t input[32 * 4 + sizeof(kXWingLabel)];
+  memcpy(input, ss_mlkem, 32);
+  memcpy(input + 32, ss_x25519, 32);
+  memcpy(input + 64, ct_x25519, 32);
+  memcpy(input + 96, pk_x25519, 32);
+  memcpy(input + 128, kXWingLabel, sizeof(kXWingLabel));
+  const bool ok = Sha3_256Hash(input, sizeof(input), shared_secret);
+  SecureClear(input, sizeof(input));
+  return ok;
+}
+
+EncryptionResult KemEncapsulate(KeyExchangeAlgorithm algorithm,
+                                const uint8_t* recipient_public_key,
+                                size_t recipient_public_key_size,
+                                KemEncapsulation* out,
+                                const uint8_t* randomness,
+                                size_t randomness_size) {
+  const int level = MlKemLevel(algorithm);
+  if (!level) {
+    return EncryptionResult::Error(EncryptionError::kUnsupportedType,
+                                   "not a KEM key exchange");
+  }
+  if (!out) return KemFail("no output");
+  if (!recipient_public_key ||
+      recipient_public_key_size != KemPublicKeySize(algorithm)) {
+    return EncryptionResult::Error(
+        EncryptionError::kInvalidKey,
+        "recipient public key must be " +
+            std::to_string(KemPublicKeySize(algorithm)) + " bytes");
+  }
+  const size_t random_size = KemEncapsulationRandomSize(algorithm);
+  std::vector<uint8_t> coins(random_size);
+  if (randomness) {
+    if (randomness_size != random_size) {
+      return EncryptionResult::Error(EncryptionError::kInvalidKey,
+                                     "encapsulation randomness must be " +
+                                         std::to_string(random_size) +
+                                         " bytes");
+    }
+    memcpy(coins.data(), randomness, random_size);
+  } else if (!internal::RandomBytes(coins.data(), random_size)) {
+    return KemFail("no random number generator");
+  }
+
+  const bool hybrid = algorithm == KeyExchangeAlgorithm::X25519_MLKEM768;
+  const uint8_t* mlkem_pk =
+      recipient_public_key + (hybrid ? kX25519PublicKeySize : 0);
+  std::vector<uint8_t> ct(MlKemCiphertextSize(level));
+  uint8_t ss_mlkem[kMLKEMSharedSecretSize];
+  bool ok = internal::MlKemEncapsulate(level, mlkem_pk, coins.data(), ct.data(),
+                                       ss_mlkem);
+  KemEncapsulation result;
+  if (ok && hybrid) {
+    const uint8_t* x_pk = recipient_public_key;
+    const uint8_t* eph_sk = coins.data() + kMLKEMEncapsulationRandomSize;
+    uint8_t eph_pk[kX25519PublicKeySize];
+    uint8_t ss_x[kX25519SharedSecretSize];
+    uint8_t ss[32];
+    ok = internal::X25519PublicFromPrivate(eph_sk, eph_pk) &&
+         X25519SharedSecret(eph_sk, x_pk, ss_x) &&
+         XWingCombiner(ss_mlkem, ss_x, eph_pk, x_pk, ss);
+    if (ok) {
+      result.shared_secret.assign(ss, ss + 32);
+      result.ephemeral_public_key.assign(eph_pk, eph_pk + kX25519PublicKeySize);
+    }
+    SecureClear(ss_x, sizeof(ss_x));
+    SecureClear(ss, sizeof(ss));
+  } else if (ok) {
+    result.shared_secret.assign(ss_mlkem, ss_mlkem + kMLKEMSharedSecretSize);
+  }
+  SecureClear(ss_mlkem, sizeof(ss_mlkem));
+  SecureClear(coins.data(), coins.size());
+  if (!ok) return KemFail("KEM encapsulation failed");
+  result.kem_ciphertext = std::move(ct);
+  *out = std::move(result);
+  return EncryptionResult::Success();
+}
+
+EncryptionResult KemDecapsulate(
+    KeyExchangeAlgorithm algorithm, const uint8_t* private_key,
+    size_t private_key_size, const uint8_t* ephemeral_public_key,
+    size_t ephemeral_public_key_size, const uint8_t* kem_ciphertext,
+    size_t kem_ciphertext_size, uint8_t* shared_secret) {
+  const int level = MlKemLevel(algorithm);
+  if (!level) {
+    return EncryptionResult::Error(EncryptionError::kUnsupportedType,
+                                   "not a KEM key exchange");
+  }
+  if (!private_key || private_key_size != KemPrivateKeySize(algorithm)) {
+    return EncryptionResult::Error(
+        EncryptionError::kInvalidKey,
+        "private key (seed) must be " +
+            std::to_string(KemPrivateKeySize(algorithm)) + " bytes");
+  }
+  if (!shared_secret) return KemFail("no output");
+  if (!kem_ciphertext || kem_ciphertext_size != MlKemCiphertextSize(level)) {
+    return EncryptionResult::Error(
+        EncryptionError::kInvalidBuffer,
+        "KEM_CIPHERTEXT must be " + std::to_string(MlKemCiphertextSize(level)) +
+            " bytes");
+  }
+  const bool hybrid = algorithm == KeyExchangeAlgorithm::X25519_MLKEM768;
+  const size_t expected_eph = hybrid ? kX25519PublicKeySize : 0;
+  if (ephemeral_public_key_size != expected_eph ||
+      (expected_eph && !ephemeral_public_key)) {
+    return EncryptionResult::Error(
+        EncryptionError::kInvalidBuffer,
+        hybrid ? "EPHEMERAL_PUBLIC_KEY must be the 32-byte X25519 key"
+               : "EPHEMERAL_PUBLIC_KEY must be empty for a pure ML-KEM");
+  }
+  if (!hybrid) {
+    return internal::MlKemDecapsulate(level, private_key, kem_ciphertext,
+                                      shared_secret)
+               ? EncryptionResult::Success()
+               : KemFail("ML-KEM decapsulation failed");
+  }
+  uint8_t mlkem_seed[kMLKEMSeedSize];
+  uint8_t x_sk[kX25519PrivateKeySize];
+  uint8_t x_pk[kX25519PublicKeySize];
+  uint8_t ss_mlkem[kMLKEMSharedSecretSize];
+  uint8_t ss_x[kX25519SharedSecretSize];
+  const bool ok =
+      ExpandXWingSeed(private_key, mlkem_seed, x_sk) &&
+      internal::X25519PublicFromPrivate(x_sk, x_pk) &&
+      internal::MlKemDecapsulate(768, mlkem_seed, kem_ciphertext, ss_mlkem) &&
+      X25519SharedSecret(x_sk, ephemeral_public_key, ss_x) &&
+      XWingCombiner(ss_mlkem, ss_x, ephemeral_public_key, x_pk, shared_secret);
+  SecureClear(mlkem_seed, sizeof(mlkem_seed));
+  SecureClear(x_sk, sizeof(x_sk));
+  SecureClear(ss_mlkem, sizeof(ss_mlkem));
+  SecureClear(ss_x, sizeof(ss_x));
+  return ok ? EncryptionResult::Success()
+            : KemFail("X25519+ML-KEM-768 decapsulation failed");
+}
+
+bool DeriveKeyWithKDF(KeyDerivationFunction kdf, const uint8_t* ikm,
+                      size_t ikm_size, const uint8_t* salt, size_t salt_size,
+                      const uint8_t* info, size_t info_size, uint8_t* okm,
+                      size_t okm_size) {
+  if (!ikm || !okm || okm_size == 0 || (!salt && salt_size) ||
+      (!info && info_size)) {
+    return false;
+  }
+  switch (kdf) {
+    case KeyDerivationFunction::HKDF_SHA256:
+      if (okm_size > 255 * 32) return false;
+      HKDF(ikm, ikm_size, salt, salt_size, info, info_size, okm, okm_size);
+      return true;
+    case KeyDerivationFunction::HKDF_SHA384:
+      return HKDFSha384(ikm, ikm_size, salt, salt_size, info, info_size, okm,
+                        okm_size);
+    case KeyDerivationFunction::SHAKE256: {
+      std::vector<uint8_t> input;
+      input.reserve(8 + salt_size + ikm_size + info_size);
+      auto be32 = [&input](size_t v) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+          input.push_back(static_cast<uint8_t>((v >> shift) & 0xFF));
+        }
+      };
+      be32(salt_size);
+      if (salt_size) input.insert(input.end(), salt, salt + salt_size);
+      be32(ikm_size);
+      input.insert(input.end(), ikm, ikm + ikm_size);
+      if (info_size) input.insert(input.end(), info, info + info_size);
+      const bool ok = Shake256(input.data(), input.size(), okm, okm_size);
+      SecureClear(input.data(), input.size());
+      return ok;
+    }
+  }
+  return false;
+}
+
+void DeriveRecordNonce(const uint8_t* nonce_start, uint64_t record_index,
+                       uint8_t* nonce) {
+  if (!nonce_start || !nonce) return;
+  unsigned carry = 0;
+  for (int i = static_cast<int>(kAESGCMNonceSize) - 1; i >= 0; --i) {
+    const unsigned sum = static_cast<unsigned>(nonce_start[i]) +
+                         static_cast<unsigned>(record_index & 0xFF) + carry;
+    nonce[i] = static_cast<uint8_t>(sum & 0xFF);
+    carry = sum >> 8;
+    record_index >>= 8;
+  }
+}
 
 // =============================================================================
 // EncryptionContext Implementation
@@ -2726,6 +3491,8 @@ struct CipherV3 {
   bool apply;  // false: a dry run that only checks the buffer
   std::set<uint64_t> tables;
   std::set<uint64_t> regions;
+  // When set, every encrypted instance's [start, start + length).
+  std::map<uint64_t, uint64_t>* spans = nullptr;
 };
 
 bool InBounds(const CipherV3& c, uint64_t pos, uint64_t len) {
@@ -2803,7 +3570,9 @@ bool VectorElements(const CipherV3& c, uint64_t ref, uint64_t element_size,
 
 // Encrypts (or decrypts) one instance in place, once.
 void CryptInstance(CipherV3& c, uint64_t start, uint64_t len) {
-  if (len == 0 || !c.regions.insert(start).second || !c.apply) return;
+  if (len == 0 || !c.regions.insert(start).second) return;
+  if (c.spans) (*c.spans)[start] = len;
+  if (!c.apply) return;
   uint8_t iv[kEncryptionIVSize];
   FieldInstanceIV(static_cast<uint32_t>(start), iv);
   EncryptBytes(c.buf + static_cast<size_t>(start), static_cast<size_t>(len),
@@ -3084,7 +3853,170 @@ EncryptionResult CipherBuffer(uint8_t* buffer, size_t buffer_size,
   }
 }
 
+// The encrypted instances of a buffer (the format-3 walk, dry run), in
+// buffer order. Refuses overlapping instances.
+EncryptionResult CollectEncryptedSpans(uint8_t* buffer, size_t buffer_size,
+                                       const uint8_t* schema,
+                                       size_t schema_size,
+                                       std::map<uint64_t, uint64_t>* spans) {
+  if (!buffer || buffer_size < sizeof(uoffset_t) ||
+      buffer_size > static_cast<size_t>(FLATBUFFERS_MAX_BUFFER_SIZE)) {
+    return Fail(EncryptionError::kInvalidBuffer, "Invalid buffer");
+  }
+  if (!schema || schema_size == 0) {
+    return Fail(EncryptionError::kInvalidSchema, "Invalid schema");
+  }
+  Verifier verifier(schema, schema_size);
+  if (!reflection::VerifySchemaBuffer(verifier)) {
+    return Fail(EncryptionError::kInvalidSchema,
+                "Schema is not a valid binary schema (.bfbs)");
+  }
+  auto schema_root = reflection::GetSchema(schema);
+  auto root_object = schema_root->root_table();
+  if (!root_object) {
+    return Fail(EncryptionError::kInvalidSchema, "No root table in schema");
+  }
+  std::set<const reflection::Object*> seen;
+  auto result = ValidateObject(schema_root, root_object, &seen);
+  if (!result.ok()) return result;
+
+  CipherV3 c;
+  c.buf = buffer;
+  c.size = buffer_size;
+  c.schema = schema_root;
+  c.apply = false;
+  c.spans = spans;
+  const uint64_t root = ReadScalar<uoffset_t>(buffer);
+  if (!InBounds(c, root, sizeof(soffset_t))) {
+    return Fail(EncryptionError::kInvalidBuffer, "Root offset out of bounds");
+  }
+  result = WalkTable(c, root_object, root, 0);
+  if (!result.ok()) return result;
+  uint64_t end = 0;
+  for (const auto& span : *spans) {
+    if (span.first < end) {
+      return Fail(
+          EncryptionError::kInvalidBuffer,
+          "Encrypted fields overlap at offset " + std::to_string(span.first));
+    }
+    end = span.first + span.second;
+  }
+  return EncryptionResult::Success();
+}
+
+EncryptionResult CipherBufferAuthenticated(
+    bool encrypt, uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
+    size_t schema_size, const EncryptionContext& ctx, uint32_t record_index,
+    const uint8_t* nonce_start, const uint8_t* aad, size_t aad_size,
+    uint8_t* auth_tag) {
+  if (!ctx.IsValid()) {
+    return Fail(EncryptionError::kInvalidKey, "Invalid encryption key");
+  }
+  if (!nonce_start || !auth_tag || (!aad && aad_size)) {
+    return Fail(EncryptionError::kInvalidKey,
+                "AES-256-GCM needs a 12-byte nonce start and a 16-byte tag");
+  }
+  std::map<uint64_t, uint64_t> spans;
+  auto result =
+      CollectEncryptedSpans(buffer, buffer_size, schema, schema_size, &spans);
+  if (!result.ok()) return result;
+
+  // Message: the encrypted instances in buffer order. Additional data: the
+  // buffer with those bytes zeroed, then the caller's aad.
+  std::vector<uint8_t> message;
+  std::vector<uint8_t> additional(buffer, buffer + buffer_size);
+  for (const auto& span : spans) {
+    const size_t start = static_cast<size_t>(span.first);
+    const size_t len = static_cast<size_t>(span.second);
+    message.insert(message.end(), buffer + start, buffer + start + len);
+    memset(additional.data() + start, 0, len);
+  }
+  if (aad_size) additional.insert(additional.end(), aad, aad + aad_size);
+
+  // Record key: HKDF-SHA256(key, no salt, "flatbuffers-buffer-gcm" ||
+  // BE32(record_index)), separate from format 3's AES-CTR record key.
+  uint8_t info[26] = "flatbuffers-buffer-gcm";
+  info[22] = static_cast<uint8_t>((record_index >> 24) & 0xFF);
+  info[23] = static_cast<uint8_t>((record_index >> 16) & 0xFF);
+  info[24] = static_cast<uint8_t>((record_index >> 8) & 0xFF);
+  info[25] = static_cast<uint8_t>(record_index & 0xFF);
+  uint8_t key[kEncryptionKeySize];
+  internal::DeriveKey(ctx.GetKey(), kEncryptionKeySize, info, sizeof(info), key,
+                      kEncryptionKeySize);
+  uint8_t nonce[kAESGCMNonceSize];
+  DeriveRecordNonce(nonce_start, record_index, nonce);
+  const bool ok =
+      encrypt ? AesGcmEncrypt(key, nonce, additional.data(), additional.size(),
+                              message.data(), message.size(), auth_tag)
+              : AesGcmDecrypt(key, nonce, additional.data(), additional.size(),
+                              message.data(), message.size(), auth_tag);
+  SecureClear(key, sizeof(key));
+  if (!ok) {
+    SecureClear(message.data(), message.size());
+    return encrypt ? Fail(EncryptionError::kCryptoError,
+                          "AES-256-GCM encryption failed")
+                   : Fail(EncryptionError::kSignatureInvalid,
+                          "AES-256-GCM authentication failed: the buffer, "
+                          "its aad or AUTH_TAG was modified, or the key is "
+                          "wrong");
+  }
+  size_t pos = 0;
+  for (const auto& span : spans) {
+    const size_t len = static_cast<size_t>(span.second);
+    memcpy(buffer + static_cast<size_t>(span.first), message.data() + pos, len);
+    pos += len;
+  }
+  SecureClear(message.data(), message.size());
+  return EncryptionResult::Success();
+}
+
 }  // namespace
+
+bool DeriveEncSessionKey(KeyDerivationFunction kdf,
+                         const uint8_t* shared_secret,
+                         size_t shared_secret_size, const uint8_t* context,
+                         size_t context_size, uint8_t* session_key) {
+  return DeriveKeyWithKDF(kdf, shared_secret, shared_secret_size, nullptr, 0,
+                          context, context_size, session_key,
+                          kEncryptionKeySize);
+}
+
+EncryptionResult GetEncryptedSpans(
+    const uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
+    size_t schema_size, std::vector<std::pair<uint32_t, uint32_t>>* spans) {
+  if (!spans) return Fail(EncryptionError::kInvalidBuffer, "No output");
+  std::map<uint64_t, uint64_t> found;
+  // The dry run never writes to the buffer.
+  auto result = CollectEncryptedSpans(const_cast<uint8_t*>(buffer), buffer_size,
+                                      schema, schema_size, &found);
+  if (!result.ok()) return result;
+  spans->clear();
+  for (const auto& span : found) {
+    spans->emplace_back(static_cast<uint32_t>(span.first),
+                        static_cast<uint32_t>(span.second));
+  }
+  return EncryptionResult::Success();
+}
+
+EncryptionResult EncryptBufferAuthenticated(
+    uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
+    size_t schema_size, const EncryptionContext& ctx, uint32_t record_index,
+    const uint8_t* nonce_start, const uint8_t* aad, size_t aad_size,
+    uint8_t* auth_tag) {
+  return CipherBufferAuthenticated(true, buffer, buffer_size, schema,
+                                   schema_size, ctx, record_index, nonce_start,
+                                   aad, aad_size, auth_tag);
+}
+
+EncryptionResult DecryptBufferAuthenticated(
+    uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
+    size_t schema_size, const EncryptionContext& ctx, uint32_t record_index,
+    const uint8_t* nonce_start, const uint8_t* aad, size_t aad_size,
+    const uint8_t* auth_tag) {
+  return CipherBufferAuthenticated(
+      false, buffer, buffer_size, schema, schema_size, ctx, record_index,
+      nonce_start, aad, aad_size, const_cast<uint8_t*>(auth_tag));
+}
 
 EncryptionResult EncryptBuffer(
     uint8_t* buffer, size_t buffer_size,

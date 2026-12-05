@@ -99,8 +99,9 @@ using namespace flatbuffers::he;
 
 // Create client with full key pair
 auto client = HEContext::CreateClient(
-    8192,             // poly_modulus_degree: 8192 slots, 128-bit security
-    HEScheme::BFV    // BFV scheme for integer arithmetic
+    16384,                    // poly_modulus_degree: 16384 slots (default)
+    HEScheme::BFV,            // BFV scheme for integer arithmetic
+    HESecurityLevel::kPQ192   // post-quantum level (default)
 );
 
 // Export keys for the server
@@ -157,7 +158,7 @@ auto ct_neg = Negate(ct_salary, server);
 ### Batching
 
 ```cpp
-// One ciphertext holds client.SlotCount() values (8192 at n = 8192).
+// One ciphertext holds client.SlotCount() values (16384 at n = 16384).
 std::vector<int64_t> values = {1, -2, 3};
 auto ct = client.EncryptInt64Vector(values);           // |v| < 2^64
 auto doubled = server.MultiplyPlain(ct.data(), ct.size(), 2);  // every slot
@@ -194,44 +195,121 @@ if (!result.ok()) {
 }
 ```
 
-## Security Parameters
+## Security Parameters (post-quantum, #1627)
 
-| Poly Modulus Degree | Coefficient Modulus Chain | Security Level | Slots | Ciphertext Size |
-|---------------------|---------------------------|----------------|-------|-----------------|
-| 8192 (default) | 5 primes: 43, 43, 44, 44, 44 bits (218 bits) | 128-bit | 8192 | 1,573,227 bytes (three moduli) |
-| 16384 | 9 primes: 48, 48, 48, 49, 49, 49, 49, 49, 49 bits (438 bits) | 128-bit | 16384 | 6,291,819 bytes (three moduli) |
+Every context has an explicit security level, `HESecurityLevel::kPQ128` or
+`kPQ192`, and an explicit coefficient modulus chain built with
+`CoeffModulus::Create(n, bits)`. Each chain is inside the quantum ceiling of
+SEAL 4.1.1 `hestdparms.h` (the HomomorphicEncryption.org standard table for
+a ternary secret, sigma = 3.19). SEAL's classical
+`CoeffModulus::BFVDefault(n, tc128)` chains are no longer used and are
+refused (Zero Backward Compatibility).
 
-Other degrees give an invalid context. The chains are SEAL 4.1.1
-`CoeffModulus::BFVDefault(n, sec_level_type::tc128)`: the
-HomomorphicEncryption.org security standard table for 128-bit classical
-security with a ternary secret. The last prime of each chain is the
-key-switching prime; the others carry ciphertexts. `GetCoeffModulusBits()`
-returns a context's chain.
+| n | Level | Chain (bits) | log2 q | Quantum ceiling | Use |
+|---|---|---|---|---|---|
+| 8192 | kPQ128 | 48 x 4 | 192 | 202 | additions, one multiplication (fresh 76 bits, 4 after) |
+| 8192 | kPQ192 | 47 x 3 | 141 | 141 | additions only (fresh 26 bits) |
+| 16384 | kPQ192 (default) | 56, 57, 57, 57, 57 | 284 | 284 | S1/S2: depth 1 + a 40-bit flood |
+| 16384 | kPQ128 | 48 x 8 | 384 | 411 | S3: depth 3 |
+| 32768 | kPQ192 | 57 x 10 | 570 | 571 | depth 4 |
+| 32768 | kPQ128 | 59 x 14 | 826 | 827 | deep circuits |
+
+`CreateClient()` with no arguments gives n = 16384, kPQ192. Other degrees
+(4096, 65536, ...) and other levels give an invalid context. The last prime
+of each chain is the key-switching prime; the others carry ciphertexts.
+`GetCoeffModulusBits()` returns a context's chain, `CoeffModulusBitCount()`
+its log2 q and `SecurityLevel()` its level. Context creation checks the chain
+prime by prime against `CoeffModulus::Create(n, bits)` and asks SEAL to
+validate the parameters (`SEALContext` with `sec_level_type::tc128`, which
+every post-quantum chain also satisfies).
+
+### Core-SVP check
+
+The level of each chain is checked with the primal uSVP estimate of the
+HomomorphicEncryption.org standard (Albrecht et al., Lattice Estimator,
+2016 cost model): the smallest BKZ block size beta with
+
+    sigma sqrt(beta) <= delta(beta)^(2 beta - d - 1) Vol^(1/d),
+    delta(beta) = ((pi beta)^(1/beta) beta / (2 pi e))^(1 / (2 (beta - 1))),
+    d = n + m + 1, Vol = q^m nu^n, nu = sigma / sqrt(2/3) (ternary secret,
+    Bai-Galbraith scaling), sigma = 3.19, m optimal,
+
+then the quantum cost 0.265 beta + 16.4 + log2(8 d) (Core-SVP is 0.265 beta).
+`wasm/test/test_pqc_and_quantum_he.mjs` recomputes it from the chains the
+library reports:
+
+| n | log2 q | beta | Core-SVP 0.265 beta | Quantum cost | Target |
+|---|---|---|---|---|---|
+| 8192 | 192 | 391 | 103.6 | 137.0 | 128 |
+| 8192 | 141 | 602 | 159.5 | 192.9 | 192 |
+| 16384 | 384 | 389 | 103.1 | 137.5 | 128 |
+| 16384 | 284 | 595 | 157.7 | 192.1 | 192 |
+| 32768 | 826 | 350 | 92.8 | 128.2 | 128 |
+| 32768 | 570 | 592 | 156.9 | 192.3 | 192 |
+| 16384 | 438 (old tc128) | 321 | 85.1 | 119.5 | refused |
+
+### Versioned keys and ciphertexts
+
+Key blobs (public, relinearization, secret) start with
+`{format version = 2, security level, lane count = 3}`; ciphertexts carry a
+16-byte `CiphertextHeader` with the format version, scheme, bound,
+log2 n and security level. `CreateServer` refuses a key whose version is not
+2, whose level is not kPQ128 / kPQ192, or whose chain is not exactly the chain
+of its declared level and degree. That covers SEAL `BFVDefault` keys (format 1
+and any relabeled key). A ciphertext of another level or degree is refused by
+every operation.
+
+### Noise flooding
+
+`FloodNoise(ct, len, statistical_bits = 40)` adds a fresh encryption of zero
+and then, in every RNS limb of c0, uniform noise e' with
+|e'| < 2^f, f = floor(log2(q_data / t)) - 8 - 1. The circuit's noise is then
+statistically hidden (distance 2^-statistical_bits) by noise placed 8 bits
+under the decryption limit. A ciphertext needs `FloodRequiredBudgetBits(40)`
+= 49 bits of budget. A client context refuses a ciphertext with less
+(`kNoiseBudgetExhausted`). About 9 bits remain after flooding
+(`FloodResidualBudgetBits()` = 8, plus rounding). Values are unchanged.
+`NoiseBudgetBits(ct, len)` reports the remaining budget, the minimum over
+the three lanes (client only).
+
+Key generation from a seed (`CreateClientSeeded`) uses the seeded PRNG for
+the keys only. Every encryption draws fresh randomness. Before #1627 a
+seeded context reused one (u, e) for every encryption.
 
 ### Noise Budget by Multiplicative Depth
 
-Remaining noise budget in bits, measured 2026-11-06 by
-`tests/he_encryption/he-batching-range.e2e.mjs` on the batching above (every
+Remaining noise budget in bits, measured 2026-12-04 by
+`tests/he_encryption/he-batching-range.e2e.mjs` on the batching below (every
 slot filled; a squaring chain of 11-bit slots, bound 176 at depth 4, and a
 chain of fresh 35-bit factors, bound 175 at depth 4). A ciphertext whose
 budget reaches 0 is refused at decryption (`kNoiseBudgetExhausted`); every
 level with budget left decrypts exactly.
 
-| n | Fresh | After 1 multiply | 2 | 3 | 4 |
+| Context | Fresh | After 1 multiply | 2 | 3 | 4 |
 |---|---|---|---|---|---|
-| 8192, squaring | 106 | 34 | 0 (refused) | refused | refused |
-| 8192, fresh factors | 106 | 34 | 0 (refused) | refused | refused |
-| 16384, squaring | 320 | 247 | 173 | 99 | 25 |
-| 16384, fresh factors | 320 | 248 | 175 | 102 | 29 |
+| 16384 kPQ192, squaring | 159 | 85 | 11 | 0 (refused) | refused |
+| 16384 kPQ192, fresh factors | 159 | 86 | 13 | 0 (refused) | refused |
+| 16384 kPQ128, squaring | 267 | 194 | 120 | 47 | 0 (refused) |
+| 16384 kPQ128, fresh factors | 267 | 195 | 122 | 49 | 0 (refused) |
+| 32768 kPQ192, squaring | 444 | 370 | 294 | 220 | 145 |
+| 32768 kPQ192, fresh factors | 444 | 370 | 296 | 222 | 149 |
 
-n = 8192 carries one multiplication; depths 2 to 4 need n = 16384. The
-default stays 8192: it serves depth-1 work at a quarter of the ciphertext
-size and a fifth of the multiply time (24 ms against 110 ms per three-modulus
-ciphertext on the measuring machine); a caller needing depth 2 to 4 passes
-16384 to `CreateClient`. Encryption noise is random, so a figure moves by
-about one bit between runs; the E2E holds every level to a registered minimum
-(8192: fresh 100, 30 after one multiply, refused after two; 16384: fresh 310,
-then 240, 165, 90, 18).
+Multiply time per three-lane ciphertext on the measuring machine: 49 ms at
+16384 kPQ192, 85 ms at 16384 kPQ128, 250 ms at 32768 kPQ192. Ciphertexts are
+3,146,095 bytes at 16384 kPQ192 and 5,505,391 bytes at 16384 kPQ128.
+Encryption noise is random, so a figure moves by about one bit between runs.
+The E2E holds every level to a registered minimum: 16384 kPQ192 fresh 152,
+then 78, 5, refused; 16384 kPQ128 fresh 260, then 187, 113, 40, refused;
+32768 kPQ192 fresh 437, then 362, 288, 213, 138.
+
+The workload shapes of `wasm/test/test_pqc_and_quantum_he.mjs` (flatc-wasm,
+every slot filled, 0 errors):
+
+| Workload | Context | Budget left |
+|---|---|---|
+| S2: dx^2 + dy^2 + dz^2 (depth 1), server context | 16384 kPQ192 | 84 bits, 9 after a 40-bit flood |
+| S3: x^3 a + x v (depth 3) | 16384 kPQ128 | 48 bits |
+| x^3 a + x v (depth 3) | 32768 kPQ192 | 222 bits |
 
 ### Float Precision
 
@@ -255,11 +333,12 @@ This section is the contract the implementation and its test
 | Item | Value |
 | --- | --- |
 | Scheme | BFV or BGV |
-| Poly modulus degree n | 8192 (default) or 16384; any other degree gives an invalid context |
-| Coefficient modulus | SEAL `CoeffModulus::BFVDefault(n, tc128)`, 128-bit security: 5 primes of 43, 43, 44, 44, 44 bits (218) at 8192; 9 primes of 48, 48, 48, 49, 49, 49, 49, 49, 49 bits (438) at 16384 |
+| Poly modulus degree n | 16384 (default), 8192 or 32768; any other degree gives an invalid context |
+| Security level | kPQ192 (default) or kPQ128; the coefficient modulus chains are under "Security Parameters" |
 | Plaintext moduli | three 60-bit batching primes, SEAL `PlainModulus::Batching(n, {60, 60, 60})` |
 | Primes at n = 8192 | t1 = 1152921504606683137, t2 = 1152921504606748673, t3 = 1152921504606830593 |
 | T = t1 t2 t3 at n = 8192 | 1532495540865518635130821056977027158796330141975560193 (2^179.9999999999997) |
+| Primes at n = 32768 | t1 = 1152921504597016577, t2 = 1152921504598720513, t3 = 1152921504606584833 |
 | Primes at n = 16384 | t1 = 1152921504606584833, t2 = 1152921504606683137, t3 = 1152921504606748673 |
 | T = t1 t2 t3 at n = 16384 | 1532495540865191964058577030327937992314109603578642433 (2^179.9999999999993) |
 | Slots per ciphertext | n |
@@ -351,32 +430,37 @@ keys use the same three-record layout behind a one-byte record count.
 - Refusals: +/-2^178 (one step outside); a value above its declared bound;
   `Multiply` of two 100-bit-bound ciphertexts; `DecryptInt64` of 2^63;
   NaN and infinity in fixed point; scale 3; a vector of n + 1 values; poly
-  modulus degrees 4096 and 32768 (refused); a value of bound 1 squared until
-  its noise budget is 0, then decrypted (added 2026-11-06 with the restated
-  acceptance).
-- At n = 16384: the coefficient modulus chain and the three primes above; one
+  modulus degrees 4096 and 65536 and a classical security level (refused);
+  a value of bound 1 squared until its noise budget is 0, then decrypted
+  (added 2026-11-06 with the restated acceptance).
+- The checks above run on the default context (n = 16384, kPQ192).
+- At n = 16384 kPQ128: the coefficient modulus chain and the three primes above; one
   vector of 16384 distinct values including +/-(2^178 - 1), round trip slot by
   slot; products of two 89-bit values and sums at the bound; the whole
   refusal set, code for code.
-- Depth: the noise budget after 1 to 4 multiplications at both degrees
-  ("Noise Budget by Multiplicative Depth"), every decryptable level exact.
+- Depth: the noise budget after 1 to 4 multiplications at 16384 kPQ192,
+  16384 kPQ128 and 32768 kPQ192 ("Noise Budget by Multiplicative Depth"),
+  every decryptable level exact.
 
 ## Ciphertext Binary Format
 
-Serialized ciphertexts include a 12-byte header and one record per plaintext
-modulus:
+Serialized ciphertexts (format version 2) include a 16-byte header and one
+record per plaintext modulus:
 
 ```
-┌──────────────────────────────────────────┐
-│  length (4 bytes)     Total size         │
-│  scheme (1 byte)      BFV=0, BGV=1       │
-│  bound_bits (1 byte)  |v| < 2^bound_bits │
-│  poly_degree_log2 (2) log2(N)            │
-│  coeff_count (4)      Polynomials        │
-├──────────────────────────────────────────┤
-│  3 x (size (4 bytes, little-endian)      │
-│       + SEAL ciphertext)                 │
-└──────────────────────────────────────────┘
+┌──────────────────────────────────────────────┐
+│  length (4 bytes)        Total size          │
+│  version (1 byte)        2                   │
+│  scheme (1 byte)         BFV=0, BGV=1        │
+│  bound_bits (1 byte)     |v| < 2^bound_bits  │
+│  poly_degree_log2 (1)    log2(N): 13 to 15   │
+│  security_level (1)      kPQ128=1, kPQ192=2  │
+│  reserved (3)            0                   │
+│  coeff_count (4)         Polynomials         │
+├──────────────────────────────────────────────┤
+│  3 x (size (4 bytes, little-endian)          │
+│       + SEAL ciphertext)                     │
+└──────────────────────────────────────────────┘
 ```
 
 ## Comparison: Field Encryption vs. Homomorphic Encryption
@@ -386,7 +470,7 @@ modulus:
 | Purpose | Protect data at rest | Compute on encrypted data |
 | Key type | Symmetric (AES-256) | Asymmetric (public/secret) |
 | Computation | Must decrypt first | Arithmetic without decryption |
-| Ciphertext size | Same as plaintext | about 1.5 MB per 8192 slots |
+| Ciphertext size | Same as plaintext | about 3.1 MB per 16384 slots (default context) |
 | Supported types | All field types | Scalar integers and floats |
 | Performance | Near-zero overhead | Significant overhead |
 | Use case | Storage encryption | Privacy-preserving computation |

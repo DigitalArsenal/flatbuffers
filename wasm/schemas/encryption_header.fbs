@@ -8,22 +8,31 @@
 
 namespace flatbuffers.encryption;
 
-// Supported key exchange algorithms
+// Key exchange algorithms. Values 0-5 are the SDS ENC 1.0.3 KeyExchange
+// ordinals; P384 is a flatbuffers extension after them.
 enum KeyExchangeAlgorithm : byte {
-  X25519 = 0,       // Curve25519 ECDH (RFC 7748)
-  Secp256k1 = 1,    // Bitcoin/Ethereum curve ECDH
-  P256 = 2,         // NIST P-256/secp256r1 ECDH
-  P384 = 3          // NIST P-384/secp384r1 ECDH
+  X25519 = 0,          // Curve25519 ECDH (RFC 7748)
+  Secp256k1 = 1,       // Bitcoin/Ethereum curve ECDH
+  P256 = 2,            // NIST P-256/secp256r1 ECDH
+  X25519_MLKEM768 = 3, // Hybrid KEM, Go 1.26 crypto/hpke.MLKEM768X25519
+                       // (X-Wing combiner); NIST Level 3. Recipient key:
+                       // 32 B X25519 || 1184 B ML-KEM-768
+  MLKEM768 = 4,        // FIPS 203 ML-KEM-768 (NIST Level 3)
+  MLKEM1024 = 5,       // FIPS 203 ML-KEM-1024 (NIST Level 5)
+  P384 = 6             // NIST P-384/secp384r1 ECDH
 }
 
-// Supported symmetric encryption algorithms
+// Symmetric encryption algorithms (SDS ENC 1.0.3 SymmetricAlgo ordinals)
 enum SymmetricAlgorithm : byte {
-  AES_256_CTR = 0   // AES-256 in CTR mode (size-preserving)
+  AES_256_CTR = 0,  // AES-256 in CTR mode (size-preserving, format 3)
+  AES_256_GCM = 1   // AES-256-GCM over the encrypted field spans; auth_tag
 }
 
-// Supported key derivation functions
+// Key derivation functions (SDS ENC 1.0.3 KDF ordinals)
 enum KeyDerivationFunction : byte {
-  HKDF_SHA256 = 0   // HKDF with SHA-256 (RFC 5869)
+  HKDF_SHA256 = 0,  // HKDF with SHA-256 (RFC 5869)
+  HKDF_SHA384 = 1,  // HKDF with SHA-384 (RFC 5869)
+  SHAKE256 = 2      // SHAKE256(BE32(|salt|)||salt||BE32(|ikm|)||ikm||info)
 }
 
 // The encryption header containing ephemeral key and algorithm metadata
@@ -40,7 +49,9 @@ table EncryptionHeader {
   // Key derivation function
   kdf: KeyDerivationFunction = HKDF_SHA256;
 
-  // Ephemeral public key (32 bytes for X25519, 33 bytes compressed for secp256k1/P256)
+  // Ephemeral public key (32 bytes for X25519 and the X25519 half of
+  // X25519_MLKEM768, 33 bytes compressed for secp256k1/P256; empty for
+  // MLKEM768/MLKEM1024)
   ephemeral_public_key: [ubyte] (required);
 
   // Optional: Recipient's public key identifier (e.g., first 8 bytes of public key hash)
@@ -70,6 +81,13 @@ table EncryptionHeader {
   // Starting nonce for CTR mode (12 bytes, generated via CSPRNG)
   // Each record increments this via 96-bit addition to derive unique per-field nonces
   nonce_start: [ubyte] (required);
+
+  // FIPS 203 KEM ciphertext: 1088 bytes (ML-KEM-768, X25519_MLKEM768) or
+  // 1568 bytes (ML-KEM-1024). Absent for ECDH.
+  kem_ciphertext: [ubyte];
+
+  // AES-256-GCM authentication tag (16 bytes) when symmetric = AES_256_GCM.
+  auth_tag: [ubyte];
 }
 
 root_type EncryptionHeader;

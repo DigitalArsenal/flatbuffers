@@ -21,10 +21,22 @@
 #include "flatbuffers/he_operations.h"
 #include "flatbuffers/idl.h"
 
+#ifdef FLATBUFFERS_HE_USE_SEAL
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wextra-semi"
+#endif
+#include <seal/seal.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <vector>
 
 // Test utilities
@@ -203,30 +215,283 @@ static void TestHEContextCreation() {
   TEST_TRUE(result.ok());
 }
 
-// Test the accepted degrees and their coefficient modulus chains
+// Test the accepted degrees and their post-quantum coefficient modulus chains
 static void TestHEDegrees() {
   std::cout << "Testing HE degrees..." << std::endl;
 
-  auto client8192 = HEContext::CreateClient(8192);
+  // The default: n = 16384 at kPQ192 (284 bits).
+  auto client = HEContext::CreateClient();
+  TEST_TRUE(client.IsValid());
+  TEST_EQ(client.GetPolyModulusDegree(), 16384u);
+  TEST_TRUE(client.SecurityLevel() == HESecurityLevel::kPQ192);
+  TEST_TRUE(client.GetCoeffModulusBits() ==
+            (std::vector<int>{56, 57, 57, 57, 57}));
+  TEST_EQ(client.CoeffModulusBitCount(), 284);
+
+  auto client8192 =
+      HEContext::CreateClient(8192, HEScheme::BFV, HESecurityLevel::kPQ128);
   TEST_TRUE(client8192.IsValid());
   TEST_EQ(client8192.SlotCount(), 8192u);
   TEST_TRUE(client8192.GetCoeffModulusBits() ==
-            (std::vector<int>{43, 43, 44, 44, 44}));
+            (std::vector<int>{48, 48, 48, 48}));
+  auto ct8 = client8192.EncryptInt64(-1234567);
+  TEST_EQ(client8192.DecryptInt64(ct8.data(), ct8.size()), -1234567);
 
-  auto client16384 = HEContext::CreateClient(16384);
+  auto client16384 =
+      HEContext::CreateClient(16384, HEScheme::BFV, HESecurityLevel::kPQ128);
   TEST_TRUE(client16384.IsValid());
-  TEST_EQ(client16384.GetPolyModulusDegree(), 16384u);
   TEST_EQ(client16384.SlotCount(), 16384u);
-  TEST_TRUE(client16384.GetCoeffModulusBits() ==
-            (std::vector<int>{48, 48, 48, 49, 49, 49, 49, 49, 49}));
+  TEST_TRUE(client16384.GetCoeffModulusBits() == std::vector<int>(8, 48));
   TEST_EQ(client16384.GetPlainModuli().size(), size_t{kPlainModulusCount});
   auto ct = client16384.EncryptInt64(-123456789012345LL);
   TEST_TRUE(!ct.empty());
   TEST_EQ(client16384.DecryptInt64(ct.data(), ct.size()), -123456789012345LL);
 
   TEST_FALSE(HEContext::CreateClient(4096).IsValid());
-  TEST_FALSE(HEContext::CreateClient(32768).IsValid());
+  TEST_FALSE(HEContext::CreateClient(65536).IsValid());
+  // No classical level exists: 0 and unknown values are refused.
+  TEST_FALSE(HEContext::CreateClient(16384, HEScheme::BFV,
+                                     static_cast<HESecurityLevel>(0))
+                 .IsValid());
+  TEST_FALSE(HEContext::CreateClient(16384, HEScheme::BFV,
+                                     static_cast<HESecurityLevel>(3))
+                 .IsValid());
 }
+
+// Every (degree, level) chain sits inside SEAL v4.1.1's hestdparms.h quantum
+// ceilings and is what a context reports.
+static void TestHEQuantumParameterTable() {
+  std::cout << "Testing HE quantum parameter table..." << std::endl;
+  struct Row {
+    uint32_t n;
+    HESecurityLevel level;
+    int ceiling;
+    int bits;
+  };
+  const Row rows[] = {
+      {8192, HESecurityLevel::kPQ128, 202, 192},
+      {8192, HESecurityLevel::kPQ192, 141, 141},
+      {16384, HESecurityLevel::kPQ128, 411, 384},
+      {16384, HESecurityLevel::kPQ192, 284, 284},
+      {32768, HESecurityLevel::kPQ128, 827, 826},
+      {32768, HESecurityLevel::kPQ192, 571, 570},
+  };
+  for (const auto& row : rows) {
+    TEST_EQ(HEQuantumMaxCoeffModulusBits(row.n, row.level), row.ceiling);
+    const auto chain = HECoeffModulusChain(row.n, row.level);
+    int total = 0;
+    for (int b : chain) total += b;
+    TEST_EQ(total, row.bits);
+    TEST_TRUE(total <= row.ceiling);
+  }
+  TEST_TRUE(HECoeffModulusChain(4096, HESecurityLevel::kPQ128).empty());
+  TEST_EQ(HEQuantumMaxCoeffModulusBits(65536, HESecurityLevel::kPQ128), 0);
+}
+
+#ifdef FLATBUFFERS_HE_USE_SEAL
+// A public-key blob in this library's format around arbitrary SEAL
+// parameters (to prove the loader refuses them).
+static std::vector<uint8_t> PublicKeyBlob(uint32_t n,
+                                          const std::vector<seal::Modulus>& q,
+                                          uint8_t version, uint8_t level) {
+  const auto plain = seal::PlainModulus::Batching(
+      n, std::vector<int>(kPlainModulusCount, kPlainModulusBits));
+  std::vector<uint8_t> out = {version, level,
+                              static_cast<uint8_t>(kPlainModulusCount)};
+  for (uint32_t i = 0; i < kPlainModulusCount; ++i) {
+    seal::EncryptionParameters parms(seal::scheme_type::bfv);
+    parms.set_poly_modulus_degree(n);
+    parms.set_coeff_modulus(q);
+    parms.set_plain_modulus(plain[i]);
+    seal::SEALContext context(parms);
+    seal::KeyGenerator keygen(context);
+    seal::PublicKey pk;
+    keygen.create_public_key(pk);
+    std::stringstream ss;
+    parms.save(ss);
+    pk.save(ss);
+    const std::string bytes = ss.str();
+    for (int b = 0; b < 4; ++b) {
+      out.push_back(static_cast<uint8_t>(bytes.size() >> (8 * b)));
+    }
+    out.insert(out.end(), bytes.begin(), bytes.end());
+  }
+  return out;
+}
+
+// InitServer refuses classical tc128 parameters, old formats and a chain that
+// is not the one of its declared level.
+static void TestHEClassicalRefused() {
+  std::cout << "Testing HE refusal of classical parameters..." << std::endl;
+  const uint8_t v = kHEFormatVersion;
+  const uint8_t pq192 = static_cast<uint8_t>(HESecurityLevel::kPQ192);
+  const uint8_t pq128 = static_cast<uint8_t>(HESecurityLevel::kPQ128);
+
+  // Positive control: the library's own chain in a hand-built blob loads.
+  auto ok = PublicKeyBlob(
+      16384, seal::CoeffModulus::Create(16384, {56, 57, 57, 57, 57}), v, pq192);
+  TEST_TRUE(HEContext::CreateServer(ok.data(), ok.size()).IsValid());
+
+  // SEAL's classical tc128 chain (438 bits > the 411-bit 128_tq ceiling).
+  for (uint8_t level : {pq128, pq192}) {
+    auto classical =
+        PublicKeyBlob(16384, seal::CoeffModulus::BFVDefault(16384), v, level);
+    TEST_FALSE(
+        HEContext::CreateServer(classical.data(), classical.size()).IsValid());
+  }
+  auto classical8192 =
+      PublicKeyBlob(8192, seal::CoeffModulus::BFVDefault(8192), v, pq128);
+  TEST_FALSE(HEContext::CreateServer(classical8192.data(), classical8192.size())
+                 .IsValid());
+  // A kPQ128 chain declared as kPQ192.
+  auto mislabeled = PublicKeyBlob(
+      16384, seal::CoeffModulus::Create(16384, std::vector<int>(8, 48)), v,
+      pq192);
+  TEST_FALSE(
+      HEContext::CreateServer(mislabeled.data(), mislabeled.size()).IsValid());
+  // Under the ceiling but not the library's chain.
+  auto other = PublicKeyBlob(
+      16384, seal::CoeffModulus::Create(16384, {50, 50, 50, 50, 50}), v, pq192);
+  TEST_FALSE(HEContext::CreateServer(other.data(), other.size()).IsValid());
+  // Format 1 (no version or level) and an unknown level.
+  auto v1 = PublicKeyBlob(
+      16384, seal::CoeffModulus::Create(16384, {56, 57, 57, 57, 57}), 1, pq192);
+  TEST_FALSE(HEContext::CreateServer(v1.data(), v1.size()).IsValid());
+  auto level0 = PublicKeyBlob(
+      16384, seal::CoeffModulus::Create(16384, {56, 57, 57, 57, 57}), v, 0);
+  TEST_FALSE(HEContext::CreateServer(level0.data(), level0.size()).IsValid());
+
+  // A ciphertext of one level does not load in a context of another.
+  auto c192 =
+      HEContext::CreateClient(16384, HEScheme::BFV, HESecurityLevel::kPQ192);
+  auto c128 =
+      HEContext::CreateClient(16384, HEScheme::BFV, HESecurityLevel::kPQ128);
+  auto ct = c192.EncryptInt64(5);
+  TEST_EQ(c128.NoiseBudgetBits(ct.data(), ct.size()), -1);
+  TEST_TRUE(IsValidCiphertext(ct.data(), ct.size()));
+  ct[4] = 1;  // header version 1
+  TEST_FALSE(IsValidCiphertext(ct.data(), ct.size()));
+  TEST_EQ(c192.NoiseBudgetBits(ct.data(), ct.size()), -1);
+}
+
+// A seeded context generates the same keys but never reuses encryption
+// randomness.
+static void TestHESeededEncryptionRandomness() {
+  std::cout << "Testing HE seeded encryption randomness..." << std::endl;
+  std::array<uint8_t, 32> seed{};
+  for (size_t i = 0; i < seed.size(); ++i) seed[i] = static_cast<uint8_t>(i);
+  auto client = HEContext::CreateClientSeeded(seed.data(), seed.size());
+  TEST_TRUE(client.IsValid());
+  auto a = client.EncryptInt64(1);
+  auto b = client.EncryptInt64(1);
+  TEST_FALSE(a == b);
+  // Enc(1) - Enc(1) is an encryption of 0 with fresh noise, not the zero
+  // ciphertext a shared (u, e) would give.
+  auto diff = client.Sub(a.data(), a.size(), b.data(), b.size());
+  TEST_EQ(client.DecryptInt64(diff.data(), diff.size()), 0);
+  TEST_TRUE(client.NoiseBudgetBits(diff.data(), diff.size()) <=
+            client.NoiseBudgetBits(a.data(), a.size()));
+}
+
+static int64_t S2Distance(int64_t dx, int64_t dy, int64_t dz) {
+  return dx * dx + dy * dy + dz * dz;
+}
+
+// S1/S2 shape at n = 16384, kPQ192: a depth-1 squared-distance polynomial
+// over batched slots, then a 40-bit noise flood.
+static void TestHEFloodNoise() {
+  std::cout << "Testing HE noise flooding..." << std::endl;
+  auto client =
+      HEContext::CreateClient(16384, HEScheme::BFV, HESecurityLevel::kPQ192);
+  auto server = HEContext::CreateServer(client.GetPublicKey().data(),
+                                        client.GetPublicKey().size());
+  TEST_TRUE(server.IsValid());
+  TEST_TRUE(server.SecurityLevel() == HESecurityLevel::kPQ192);
+  TEST_TRUE(server
+                .SetRelinKeys(client.GetRelinKeys().data(),
+                              client.GetRelinKeys().size())
+                .ok());
+  std::vector<int64_t> dx, dy, dz;
+  for (int i = 0; i < 64; ++i) {
+    dx.push_back(1000 * i - 31000);
+    dy.push_back(-777 * i + 12345);
+    dz.push_back(31 * i * i - 4000);
+  }
+  auto cx = client.EncryptInt64Vector(dx, 20);
+  auto cy = client.EncryptInt64Vector(dy, 20);
+  auto cz = client.EncryptInt64Vector(dz, 20);
+  auto d2 =
+      server.Add(server.Add(server.Multiply(cx, cx), server.Multiply(cy, cy)),
+                 server.Multiply(cz, cz));
+  TEST_TRUE(!d2.empty());
+  const int before = client.NoiseBudgetBits(d2.data(), d2.size());
+  std::cout << "  n=16384 kPQ192 depth-1 budget: " << before << " bits"
+            << std::endl;
+  TEST_TRUE(before >= client.FloodRequiredBudgetBits(40));
+  auto flooded = server.FloodNoise(d2.data(), d2.size(), 40);
+  TEST_TRUE(!flooded.empty());
+  TEST_FALSE(flooded == d2);
+  const int after = client.NoiseBudgetBits(flooded.data(), flooded.size());
+  std::cout << "  after 40-bit flood: " << after << " bits" << std::endl;
+  TEST_TRUE(after > 0);
+  TEST_TRUE(after <= client.FloodResidualBudgetBits() + 2);
+  auto values = client.DecryptInt64Vector(flooded.data(), flooded.size());
+  int errors = 0;
+  for (size_t i = 0; i < values.size(); ++i) {
+    const int64_t expected =
+        i < dx.size() ? S2Distance(dx[i], dy[i], dz[i]) : 0;
+    if (values[i] != expected) ++errors;
+  }
+  TEST_EQ(errors, 0);
+  // The client refuses to flood a ciphertext without the budget for it.
+  auto deep = client.Multiply(d2, d2);
+  const int deep_budget = client.NoiseBudgetBits(deep.data(), deep.size());
+  if (deep_budget < client.FloodRequiredBudgetBits(40)) {
+    TEST_TRUE(client.FloodNoise(deep.data(), deep.size(), 40).empty());
+    TEST_TRUE(client.LastError().error == HEError::kNoiseBudgetExhausted);
+  }
+}
+
+// S3 shape: a depth-3 polynomial at n = 16384 kPQ128 and n = 32768.
+static void TestHEDepthThree() {
+  std::cout << "Testing HE depth-3 circuits..." << std::endl;
+  struct Case {
+    uint32_t n;
+    HESecurityLevel level;
+  };
+  for (const Case c : {Case{16384, HESecurityLevel::kPQ128},
+                       Case{32768, HESecurityLevel::kPQ192},
+                       Case{32768, HESecurityLevel::kPQ128}}) {
+    auto client = HEContext::CreateClient(c.n, HEScheme::BFV, c.level);
+    TEST_TRUE(client.IsValid());
+    std::vector<int64_t> x, v, a;
+    for (int i = 0; i < 32; ++i) {
+      x.push_back(17 * i - 250);
+      v.push_back(-3 * i + 40);
+      a.push_back(i % 7 - 3);
+    }
+    auto cx = client.EncryptInt64Vector(x, 12);
+    auto cv = client.EncryptInt64Vector(v, 12);
+    auto ca = client.EncryptInt64Vector(a, 12);
+    // p = x^3 a + x v (multiplicative depth 3)
+    auto x2 = client.Multiply(cx, cx);
+    auto x3 = client.Multiply(x2, cx);
+    auto p = client.Add(client.Multiply(x3, ca), client.Multiply(cx, cv));
+    TEST_TRUE(!p.empty());
+    const int budget = client.NoiseBudgetBits(p.data(), p.size());
+    std::cout << "  n=" << c.n << " " << HESecurityLevelName(c.level) << " ("
+              << client.CoeffModulusBitCount()
+              << " b) depth-3 budget: " << budget << " bits" << std::endl;
+    TEST_TRUE(budget > 0);
+    auto values = client.DecryptInt64Vector(p.data(), p.size());
+    int errors = 0;
+    for (size_t i = 0; i < x.size(); ++i) {
+      if (values[i] != x[i] * x[i] * x[i] * a[i] + x[i] * v[i]) ++errors;
+    }
+    TEST_EQ(errors, 0);
+  }
+}
+#endif
 
 // Test encrypt/decrypt round-trip
 static void TestHEEncryptDecrypt() {
@@ -522,6 +787,11 @@ int main(int argc, char** argv) {
 
   TestHEContextCreation();
   TestHEDegrees();
+  TestHEQuantumParameterTable();
+  TestHEClassicalRefused();
+  TestHESeededEncryptionRandomness();
+  TestHEFloodNoise();
+  TestHEDepthThree();
   TestHEEncryptDecrypt();
   TestHEOperations();
   TestHEOperationsFunctions();

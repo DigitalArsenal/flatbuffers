@@ -203,8 +203,12 @@ inline bool IsValidCiphertext(const uint8_t* data, size_t len) {
 
   // Basic sanity checks
   if (header->length != len) return false;
+  if (header->version != kHEFormatVersion) return false;
   if (header->scheme > static_cast<uint8_t>(HEScheme::BGV)) return false;
-  if (header->poly_degree_log2 < 10 || header->poly_degree_log2 > 16)
+  if (header->poly_degree_log2 < 13 || header->poly_degree_log2 > 15)
+    return false;
+  if (header->security_level != static_cast<uint8_t>(HESecurityLevel::kPQ128) &&
+      header->security_level != static_cast<uint8_t>(HESecurityLevel::kPQ192))
     return false;
 
   return true;

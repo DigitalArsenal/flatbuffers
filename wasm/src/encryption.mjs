@@ -703,6 +703,301 @@ export function ed25519Verify(publicKey, data, signature) {
 }
 
 // =============================================================================
+// SDS ENC 1.0.3 post-quantum path (KEMs, KDFs, AES-256-GCM)
+// =============================================================================
+
+/** ENC KeyExchange wire values (SDS ENC 1.0.3). */
+export const KeyExchange = Object.freeze({
+  X25519: 0,
+  Secp256k1: 1,
+  P256: 2,
+  X25519_MLKEM768: 3,
+  MLKEM768: 4,
+  MLKEM1024: 5,
+});
+
+/** ENC SymmetricAlgo wire values. */
+export const SymmetricAlgo = Object.freeze({ AES_256_CTR: 0, AES_256_GCM: 1 });
+
+/** ENC KDF wire values. */
+export const KDF = Object.freeze({ HKDF_SHA256: 0, HKDF_SHA384: 1, SHAKE256: 2 });
+
+export const AES_GCM_NONCE_SIZE = 12;
+export const AES_GCM_TAG_SIZE = 16;
+export const KEM_SHARED_SECRET_SIZE = 32;
+export const MLKEM_SEED_SIZE = 64;
+export const MLKEM768_PUBLIC_KEY_SIZE = 1184;
+export const MLKEM768_CIPHERTEXT_SIZE = 1088;
+export const MLKEM1024_PUBLIC_KEY_SIZE = 1568;
+export const MLKEM1024_CIPHERTEXT_SIZE = 1568;
+export const X25519_MLKEM768_SEED_SIZE = 32;
+export const X25519_MLKEM768_PUBLIC_KEY_SIZE = 1216;
+/** X-Wing combiner label `\.//^\` (Go 1.26 crypto/hpke.MLKEM768X25519). */
+export const XWING_LABEL = Object.freeze([0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]);
+
+function kemError(fallback) {
+  const message = _module._wasm_crypto_kem_error ? _module.UTF8ToString(_module._wasm_crypto_kem_error()) : '';
+  return new CryptoError(message || fallback, CryptoErrorCode.WASM_ERROR);
+}
+
+function toBytes(value, name) {
+  if (value === undefined || value === null) return new Uint8Array(0);
+  if (typeof value === 'string') return new TextEncoder().encode(value);
+  if (value instanceof Uint8Array) return value;
+  throw new CryptoError(`${name} must be a Uint8Array or string`, CryptoErrorCode.INVALID_INPUT);
+}
+
+// Run fn with each input copied into WASM memory; frees everything after.
+function withWasmBytes(inputs, fn) {
+  const ptrs = [];
+  try {
+    for (const bytes of inputs) {
+      const ptr = walloc(bytes.length);
+      if (bytes.length) wwrite(ptr, bytes);
+      ptrs.push(ptr);
+    }
+    return fn(...ptrs);
+  } finally {
+    inputs.forEach((bytes, i) => { if (ptrs[i] !== undefined) wfreeSecure(ptrs[i], Math.max(bytes.length, 1)); });
+  }
+}
+
+/** True when this flatc-wasm build has the SDS ENC 1.0.3 post-quantum path. */
+export function hasPostQuantum() {
+  ensureInit();
+  return typeof _module._wasm_crypto_has_pqc === 'function' && _module._wasm_crypto_has_pqc() === 1;
+}
+
+/**
+ * Sizes of a KEM key exchange (KeyExchange.X25519_MLKEM768, MLKEM768,
+ * MLKEM1024): private key (seed), public key, KEM ciphertext, encapsulation
+ * randomness.
+ */
+export function kemSizes(keyExchange) {
+  ensureInit();
+  const out = walloc(16);
+  try {
+    if (_module._wasm_crypto_kem_sizes(keyExchange, out) !== 0) {
+      throw new CryptoError(`KeyExchange ${keyExchange} is not a KEM`, CryptoErrorCode.INVALID_INPUT);
+    }
+    const v = new Uint32Array(wread(out, 16).buffer);
+    return { privateKey: v[0], publicKey: v[1], ciphertext: v[2], randomness: v[3] };
+  } finally {
+    wfree(out);
+  }
+}
+
+/**
+ * KEM key pair from a seed: 64 bytes (d || z) for ML-KEM, the 32-byte X-Wing
+ * seed of Go's hpke.MLKEM768X25519() for X25519_MLKEM768. The private key is
+ * the seed. The X25519_MLKEM768 public key is X25519 (32) || ML-KEM-768 (1184).
+ */
+export function kemKeyPairFromSeed(keyExchange, seed) {
+  const sizes = kemSizes(keyExchange);
+  if (!(seed instanceof Uint8Array) || seed.length !== sizes.privateKey) {
+    throw new CryptoError(`Seed must be ${sizes.privateKey} bytes`, CryptoErrorCode.INVALID_KEY);
+  }
+  const pkPtr = walloc(sizes.publicKey);
+  try {
+    withWasmBytes([seed], (seedPtr) => {
+      if (_module._wasm_crypto_kem_keypair_from_seed(keyExchange, seedPtr, seed.length, pkPtr) !== 0) {
+        throw kemError('KEM key generation failed');
+      }
+    });
+    return { privateKey: new Uint8Array(seed), publicKey: wread(pkPtr, sizes.publicKey) };
+  } finally {
+    wfree(pkPtr);
+  }
+}
+
+/** KEM key pair from fresh randomness. */
+export function kemGenerateKeyPair(keyExchange) {
+  const sizes = kemSizes(keyExchange);
+  _module._wasm_crypto_inject_entropy && withWasmBytes([getRandomBytes(32)], (p) => _module._wasm_crypto_inject_entropy(p, 32));
+  return kemKeyPairFromSeed(keyExchange, getRandomBytes(sizes.privateKey));
+}
+
+/**
+ * Encapsulate to a recipient public key.
+ * @param {number} keyExchange
+ * @param {Uint8Array} publicKey
+ * @param {Uint8Array} [randomness] known-answer tests only: ML-KEM m (32),
+ *   then for X25519_MLKEM768 the X25519 ephemeral private key (32). Defaults
+ *   to fresh randomness from crypto.getRandomValues.
+ * @returns {{sharedSecret: Uint8Array, ephemeralPublicKey: Uint8Array, kemCiphertext: Uint8Array}}
+ *   ephemeralPublicKey and kemCiphertext are ENC.EPHEMERAL_PUBLIC_KEY and
+ *   ENC.KEM_CIPHERTEXT (ephemeralPublicKey is empty for pure ML-KEM).
+ */
+export function kemEncapsulate(keyExchange, publicKey, randomness) {
+  const sizes = kemSizes(keyExchange);
+  if (!(publicKey instanceof Uint8Array) || publicKey.length !== sizes.publicKey) {
+    throw new CryptoError(`Public key must be ${sizes.publicKey} bytes`, CryptoErrorCode.INVALID_KEY);
+  }
+  const coins = randomness ? new Uint8Array(randomness) : getRandomBytes(sizes.randomness);
+  if (coins.length !== sizes.randomness) {
+    throw new CryptoError(`Randomness must be ${sizes.randomness} bytes`, CryptoErrorCode.INVALID_INPUT);
+  }
+  const ephSize = keyExchange === KeyExchange.X25519_MLKEM768 ? X25519_PUBLIC_KEY_SIZE : 0;
+  const ssPtr = walloc(KEM_SHARED_SECRET_SIZE);
+  const ephPtr = walloc(Math.max(ephSize, 1));
+  const ctPtr = walloc(sizes.ciphertext);
+  try {
+    withWasmBytes([publicKey, coins], (pkPtr, rPtr) => {
+      if (_module._wasm_crypto_kem_encapsulate(keyExchange, pkPtr, publicKey.length, rPtr, coins.length,
+                                               ssPtr, ephPtr, ctPtr) !== 0) {
+        throw kemError('KEM encapsulation failed');
+      }
+    });
+    return {
+      sharedSecret: wread(ssPtr, KEM_SHARED_SECRET_SIZE),
+      ephemeralPublicKey: wread(ephPtr, ephSize),
+      kemCiphertext: wread(ctPtr, sizes.ciphertext),
+    };
+  } finally {
+    coins.fill(0);
+    wfreeSecure(ssPtr, KEM_SHARED_SECRET_SIZE);
+    wfree(ephPtr);
+    wfree(ctPtr);
+  }
+}
+
+/**
+ * Decapsulate ENC.EPHEMERAL_PUBLIC_KEY / ENC.KEM_CIPHERTEXT with the private
+ * key (seed). A tampered ciphertext yields an unrelated secret (FIPS 203
+ * implicit rejection); the AES-256-GCM tag is what detects it.
+ */
+export function kemDecapsulate(keyExchange, privateKey, ephemeralPublicKey, kemCiphertext) {
+  ensureInit();
+  const eph = toBytes(ephemeralPublicKey, 'ephemeralPublicKey');
+  const ssPtr = walloc(KEM_SHARED_SECRET_SIZE);
+  try {
+    withWasmBytes([privateKey, eph, kemCiphertext], (skPtr, ephPtr, ctPtr) => {
+      if (_module._wasm_crypto_kem_decapsulate(keyExchange, skPtr, privateKey.length, ephPtr, eph.length,
+                                               ctPtr, kemCiphertext.length, ssPtr) !== 0) {
+        throw kemError('KEM decapsulation failed');
+      }
+    });
+    return wread(ssPtr, KEM_SHARED_SECRET_SIZE);
+  } finally {
+    wfreeSecure(ssPtr, KEM_SHARED_SECRET_SIZE);
+  }
+}
+
+/** SHA3-256 (FIPS 202). */
+export function sha3_256(data) {
+  ensureInit();
+  const bytes = toBytes(data, 'data');
+  const out = walloc(32);
+  try {
+    withWasmBytes([bytes], (p) => {
+      if (_module._wasm_crypto_sha3_256(p, bytes.length, out) !== 0) throw kemError('SHA3-256 failed');
+    });
+    return wread(out, 32);
+  } finally {
+    wfree(out);
+  }
+}
+
+/** SHAKE256 (FIPS 202) with `length` output bytes. */
+export function shake256(data, length) {
+  ensureInit();
+  const bytes = toBytes(data, 'data');
+  const out = walloc(length);
+  try {
+    withWasmBytes([bytes], (p) => {
+      if (_module._wasm_crypto_shake256(p, bytes.length, out, length) !== 0) throw kemError('SHAKE256 failed');
+    });
+    return wread(out, length);
+  } finally {
+    wfree(out);
+  }
+}
+
+/**
+ * Derive `length` bytes with an ENC KDF:
+ *   KDF.HKDF_SHA256 / KDF.HKDF_SHA384: HKDF (RFC 5869)
+ *   KDF.SHAKE256: SHAKE256(BE32(|salt|) || salt || BE32(|ikm|) || ikm || info)
+ */
+export function deriveKeyWithKDF(kdf, ikm, salt, info, length = KEY_SIZE) {
+  ensureInit();
+  const s = toBytes(salt, 'salt');
+  const i = toBytes(info, 'info');
+  const out = walloc(length);
+  try {
+    withWasmBytes([ikm, s, i], (ikmPtr, saltPtr, infoPtr) => {
+      if (_module._wasm_crypto_kdf(kdf, ikmPtr, ikm.length, saltPtr, s.length, infoPtr, i.length, out, length) !== 0) {
+        throw new CryptoError(`KDF ${kdf} failed`, CryptoErrorCode.INVALID_INPUT);
+      }
+    });
+    return wread(out, length);
+  } finally {
+    wfreeSecure(out, length);
+  }
+}
+
+/**
+ * The 32-byte ENC session key: KDF(shared secret, no salt, info = CONTEXT).
+ * With KDF.HKDF_SHA256 this is the key forEncryption derives for the
+ * classical exchanges.
+ */
+export function deriveEncSessionKey(kdf, sharedSecret, context) {
+  return deriveKeyWithKDF(kdf, sharedSecret, null, toBytes(context, 'context'), KEY_SIZE);
+}
+
+/** AES-256-GCM: returns { ciphertext, tag }. */
+export function aesGcmEncrypt(key, nonce, plaintext, aad) {
+  ensureInit();
+  const a = toBytes(aad, 'aad');
+  const tagPtr = walloc(AES_GCM_TAG_SIZE);
+  try {
+    return withWasmBytes([key, nonce, a, plaintext], (kPtr, nPtr, aPtr, dPtr) => {
+      if (_module._wasm_crypto_aes_gcm_encrypt(kPtr, nPtr, aPtr, a.length, dPtr, plaintext.length, tagPtr) !== 0) {
+        throw new CryptoError('AES-256-GCM encryption failed', CryptoErrorCode.WASM_ERROR);
+      }
+      return { ciphertext: wread(dPtr, plaintext.length), tag: wread(tagPtr, AES_GCM_TAG_SIZE) };
+    });
+  } finally {
+    wfree(tagPtr);
+  }
+}
+
+/** AES-256-GCM decrypt; throws when the tag does not verify. */
+export function aesGcmDecrypt(key, nonce, ciphertext, tag, aad) {
+  ensureInit();
+  const a = toBytes(aad, 'aad');
+  return withWasmBytes([key, nonce, a, ciphertext, tag], (kPtr, nPtr, aPtr, dPtr, tPtr) => {
+    if (_module._wasm_crypto_aes_gcm_decrypt(kPtr, nPtr, aPtr, a.length, dPtr, ciphertext.length, tPtr) !== 0) {
+      throw new CryptoError('AES-256-GCM authentication failed', CryptoErrorCode.AUTHENTICATION_FAILED);
+    }
+    return wread(dPtr, ciphertext.length);
+  });
+}
+
+/**
+ * The [offset, length] of every encrypted field instance of `buffer` (the
+ * bytes format 3 and AES-256-GCM field encryption encrypt), in buffer order.
+ * @param {Uint8Array} buffer FlatBuffer without a size prefix
+ * @param {Uint8Array} schema binary schema (.bfbs, --bfbs-builtins)
+ */
+export function encryptedFieldSpans(buffer, schema) {
+  ensureInit();
+  return withWasmBytes([buffer, schema], (bPtr, sPtr) => {
+    const count = _module._wasm_crypto_encrypted_spans(bPtr, buffer.length, sPtr, schema.length, 0, 0);
+    if (count < 0) throw kemError('the buffer does not match the schema');
+    const out = walloc(Math.max(count * 8, 1));
+    try {
+      _module._wasm_crypto_encrypted_spans(bPtr, buffer.length, sPtr, schema.length, out, count);
+      const v = new Uint32Array(wread(out, count * 8).buffer);
+      const spans = [];
+      for (let i = 0; i < count; i++) spans.push([v[2 * i], v[2 * i + 1]]);
+      return spans;
+    } finally {
+      wfree(out);
+    }
+  });
+}
+
+// =============================================================================
 // Header Utilities
 // =============================================================================
 
@@ -1018,6 +1313,135 @@ export class EncryptionContext {
       wfree(ivPtr);
       wfree(dataPtr);
     }
+  }
+
+  /**
+   * Session for the SDS ENC 1.0.3 post-quantum exchanges.
+   * @param {Uint8Array} recipientPublicKey X25519 || ML-KEM-768 (1216 bytes)
+   *   for X25519_MLKEM768, else the ML-KEM public key
+   * @param {{keyExchange?: number, kdf?: number, symmetric?: number,
+   *   context?: string, nonceStart?: Uint8Array, randomness?: Uint8Array}} [options]
+   *   Defaults: KeyExchange.X25519_MLKEM768, KDF.HKDF_SHA384,
+   *   SymmetricAlgo.AES_256_GCM. randomness: known-answer tests only.
+   */
+  static forPostQuantumEncryption(recipientPublicKey, options = {}) {
+    const keyExchange = options.keyExchange ?? KeyExchange.X25519_MLKEM768;
+    const kdf = options.kdf ?? KDF.HKDF_SHA384;
+    const symmetric = options.symmetric ?? SymmetricAlgo.AES_256_GCM;
+    const context = options.context || null;
+    const enc = kemEncapsulate(keyExchange, recipientPublicKey, options.randomness);
+    const key = deriveEncSessionKey(kdf, enc.sharedSecret, context);
+    enc.sharedSecret.fill(0);
+    const ctx = new EncryptionContext(key, options.nonceStart || generateNonceStart());
+    key.fill(0);
+    ctx._pq = { keyExchange, kdf, symmetric, ephemeralPublicKey: enc.ephemeralPublicKey, kemCiphertext: enc.kemCiphertext };
+    ctx._context = context;
+    ctx._recipientKeyId = computeKeyId(recipientPublicKey);
+    ctx._version = FIELD_ENCRYPTION_V3;
+    return ctx;
+  }
+
+  /**
+   * Session from a received ENC header (getEncHeader() fields).
+   * @param {Uint8Array} recipientPrivateKey the KEM seed
+   * @param {{keyExchange: number, kdf: number, symmetric: number,
+   *   ephemeralPublicKey: Uint8Array, kemCiphertext: Uint8Array,
+   *   nonceStart: Uint8Array, context?: string}} header
+   */
+  static forPostQuantumDecryption(recipientPrivateKey, header) {
+    const ss = kemDecapsulate(header.keyExchange, recipientPrivateKey, header.ephemeralPublicKey, header.kemCiphertext);
+    const key = deriveEncSessionKey(header.kdf, ss, header.context || null);
+    ss.fill(0);
+    const ctx = new EncryptionContext(key, header.nonceStart);
+    key.fill(0);
+    ctx._pq = {
+      keyExchange: header.keyExchange, kdf: header.kdf, symmetric: header.symmetric,
+      ephemeralPublicKey: new Uint8Array(header.ephemeralPublicKey || []), kemCiphertext: new Uint8Array(header.kemCiphertext),
+    };
+    ctx._context = header.context || null;
+    ctx._version = FIELD_ENCRYPTION_V3;
+    return ctx;
+  }
+
+  /**
+   * AES-256-GCM field encryption of one record, in place: the (encrypted)
+   * fields format 3 encrypts, as one GCM message whose additional data is the
+   * whole buffer with those bytes zeroed, then `aad`. Returns the 16-byte tag
+   * (ENC.AUTH_TAG).
+   */
+  encryptBufferAuthenticated(buffer, schema, recordIndex = 0, aad) {
+    return this._gcmBuffer(true, buffer, schema, recordIndex, aad, null);
+  }
+
+  /** Verify `tag` and decrypt in place; throws (buffer unchanged) on mismatch. */
+  decryptBufferAuthenticated(buffer, schema, tag, recordIndex = 0, aad) {
+    this._gcmBuffer(false, buffer, schema, recordIndex, aad, tag);
+  }
+
+  /** Format-3 AES-256-CTR field encryption of one record, in place. */
+  encryptBuffer(buffer, schema, recordIndex = 0) {
+    this._ctrBuffer(true, buffer, schema, recordIndex);
+  }
+
+  decryptBuffer(buffer, schema, recordIndex = 0) {
+    this._ctrBuffer(false, buffer, schema, recordIndex);
+  }
+
+  _ctrBuffer(encrypt, buffer, schema, recordIndex) {
+    ensureInit();
+    const ctx = this._wasmCtx;
+    withWasmBytes([buffer, schema], (bPtr, sPtr) => {
+      const fn = encrypt ? _module._wasm_crypto_encrypt_buffer_ex : _module._wasm_crypto_decrypt_buffer_ex;
+      if (fn(bPtr, buffer.length, sPtr, schema.length, ctx, recordIndex, FIELD_ENCRYPTION_V3) !== 0) {
+        throw new CryptoError(_module.UTF8ToString(_module._wasm_crypto_buffer_cipher_error()) || 'buffer cipher failed',
+                              CryptoErrorCode.INVALID_INPUT);
+      }
+      buffer.set(wread(bPtr, buffer.length));
+    });
+  }
+
+  _gcmBuffer(encrypt, buffer, schema, recordIndex, aad, tag) {
+    ensureInit();
+    if (!this._nonceStart || this._nonceStart.length !== NONCE_SIZE) {
+      throw new CryptoError('AES-256-GCM field encryption needs a 12-byte nonceStart', CryptoErrorCode.INVALID_INPUT);
+    }
+    const a = toBytes(aad, 'aad');
+    const t = encrypt ? new Uint8Array(AES_GCM_TAG_SIZE) : tag;
+    if (!(t instanceof Uint8Array) || t.length !== AES_GCM_TAG_SIZE) {
+      throw new CryptoError('AUTH_TAG must be 16 bytes', CryptoErrorCode.INVALID_INPUT);
+    }
+    const ctx = this._wasmCtx;
+    return withWasmBytes([buffer, schema, this._nonceStart, a, t], (bPtr, sPtr, nPtr, aPtr, tPtr) => {
+      const rc = encrypt
+        ? _module._wasm_crypto_encrypt_buffer_gcm(bPtr, buffer.length, sPtr, schema.length, ctx, recordIndex, nPtr, aPtr, a.length, tPtr)
+        : _module._wasm_crypto_decrypt_buffer_gcm(bPtr, buffer.length, sPtr, schema.length, ctx, recordIndex, nPtr, aPtr, a.length, tPtr);
+      if (rc !== 0) {
+        throw new CryptoError(_module.UTF8ToString(_module._wasm_crypto_kem_error()) || 'AES-256-GCM field encryption failed',
+                              encrypt ? CryptoErrorCode.WASM_ERROR : CryptoErrorCode.AUTHENTICATION_FAILED);
+      }
+      buffer.set(wread(bPtr, buffer.length));
+      return encrypt ? wread(tPtr, AES_GCM_TAG_SIZE) : undefined;
+    });
+  }
+
+  /**
+   * SDS ENC 1.0.3 header fields of a post-quantum session (names as in the
+   * ENC table). authTag: the record's tag from encryptBufferAuthenticated.
+   */
+  getEncHeader(authTag) {
+    if (!this._pq) throw new CryptoError('Not a post-quantum session: use forPostQuantumEncryption()');
+    return {
+      VERSION: 1,
+      KEY_EXCHANGE: this._pq.keyExchange,
+      SYMMETRIC: this._pq.symmetric,
+      KEY_DERIVATION: this._pq.kdf,
+      EPHEMERAL_PUBLIC_KEY: new Uint8Array(this._pq.ephemeralPublicKey),
+      NONCE_START: new Uint8Array(this._nonceStart),
+      RECIPIENT_KEY_ID: this._recipientKeyId ? new Uint8Array(this._recipientKeyId) : undefined,
+      CONTEXT: this._context || undefined,
+      KEM_CIPHERTEXT: new Uint8Array(this._pq.kemCiphertext),
+      AUTH_TAG: authTag ? new Uint8Array(authTag) : undefined,
+    };
   }
 
   getHeader() {

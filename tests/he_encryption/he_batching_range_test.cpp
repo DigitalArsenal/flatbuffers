@@ -16,11 +16,11 @@
 
 // Batching, range and depth driver for he-batching-range.e2e.mjs. It
 // encrypts and decrypts the registered known-answer set (docs/source/
-// homomorphic_encryption.md, "Batching and Range") at n = 8192, repeats the
-// slot round trip, the arithmetic at the bound and every refusal at
-// n = 16384, measures the noise budget after 1 to 4 multiplications at both
-// degrees, and prints every input and output as JSON; the E2E checks them
-// exactly with BigInt.
+// homomorphic_encryption.md, "Batching and Range") on the default context
+// (n = 16384, kPQ192), repeats the slot round trip, the arithmetic at the
+// bound and every refusal at n = 16384 kPQ128, measures the noise budget
+// after 1 to 4 multiplications on both and at n = 32768 kPQ192, and prints
+// every input and output as JSON; the E2E checks them exactly with BigInt.
 
 #include <chrono>
 #include <cmath>
@@ -107,6 +107,8 @@ void IntArray(const char* key, const std::vector<int>& v) {
 }
 
 void Moduli(const HEContext& ctx) {
+  Raw(std::string("\"securityLevel\":") +
+      Str(HESecurityLevelName(ctx.SecurityLevel())) + ",");
   Raw("\"plainModuli\":[");
   const auto moduli = ctx.GetPlainModuli();
   for (size_t i = 0; i < moduli.size(); ++i) {
@@ -204,8 +206,15 @@ void Refusals(const HEContext& client, const HEContext& server, size_t n,
           }));
   refusal("poly modulus degree 4096",
           HEContext::CreateClient(4096).IsValid() ? "none" : "kInvalidContext");
-  refusal("poly modulus degree 32768",
-          HEContext::CreateClient(32768).IsValid() ? "none" : "kInvalidContext");
+  refusal("poly modulus degree 65536", HEContext::CreateClient(65536).IsValid()
+                                           ? "none"
+                                           : "kInvalidContext");
+  refusal("classical security level",
+          HEContext::CreateClient(degree, HEScheme::BFV,
+                                  static_cast<HESecurityLevel>(0))
+                  .IsValid()
+              ? "none"
+              : "kInvalidContext");
   {
     const int32_t id = wasi_he_context_create_client(degree);
     const int64_t values[] = {300};
@@ -297,11 +306,27 @@ void Depth(const HEContext& client, const HEContext& server, std::mt19937_64& rn
   Raw("}");
 }
 
-// n = 16384: the chain, the slot round trip, arithmetic at the bound and the
-// refusal set.
-void Degree16384(std::mt19937_64& rng, HEContext* client_out,
-                 HEContext* server_out) {
-  HEContext client = HEContext::CreateClient(16384);
+// A client and its public-key server context.
+bool MakePair(uint32_t degree, HESecurityLevel level, HEContext* client_out,
+              HEContext* server_out) {
+  HEContext client = HEContext::CreateClient(degree, HEScheme::BFV, level);
+  if (!client.IsValid()) return false;
+  const std::vector<uint8_t> pk = client.GetPublicKey();
+  const std::vector<uint8_t> rk = client.GetRelinKeys();
+  HEContext server = HEContext::CreateServer(pk.data(), pk.size());
+  if (!server.IsValid() || !server.SetRelinKeys(rk.data(), rk.size()).ok()) {
+    return false;
+  }
+  *client_out = std::move(client);
+  *server_out = std::move(server);
+  return true;
+}
+
+// The second context (n = 16384, kPQ128, the S3 chain): the chain, the slot
+// round trip, arithmetic at the bound and the refusal set.
+void SecondContext(std::mt19937_64& rng, uint32_t degree, HESecurityLevel level,
+                   HEContext* client_out, HEContext* server_out) {
+  HEContext client = HEContext::CreateClient(degree, HEScheme::BFV, level);
   if (!client.IsValid()) {
     Raw("{\"error\":\"client context invalid\"}");
     return;
@@ -384,7 +409,7 @@ void Degree16384(std::mt19937_64& rng, HEContext* client_out,
     WideArray("sum", client.DecryptWideVector(sum.data(), sum.size()), n);
     Raw("},");
   }
-  Refusals(client, server, n, 16384);
+  Refusals(client, server, n, degree);
   Raw(",\"measured\":{\"encryptMsPerCiphertext\":" + Num(encrypt_ms) +
       ",\"decryptMsPerCiphertext\":" + Num(decrypt_ms) +
       ",\"multiplyMs\":" + Num(multiply_ms) +
@@ -489,9 +514,11 @@ int main() {
   {
     std::vector<WideInt> v(n);
     for (size_t i = 0; i < n; ++i) {
-      const uint32_t bits = 14 + static_cast<uint32_t>(rng() % (kMaxBoundBits - 13));
+      const uint32_t bits =
+          15 + static_cast<uint32_t>(rng() % (kMaxBoundBits - 14));
       v[i] = RandomWide(rng, bits, rng() & 1);
-      v[i].magnitude[0] = (v[i].magnitude[0] & ~uint64_t{0x1fff}) | i;  // distinct
+      v[i].magnitude[0] =
+          (v[i].magnitude[0] & ~uint64_t{0x3fff}) | i;  // distinct
     }
     v[0] = Pow2Minus1(kMaxBoundBits);
     v[1] = Neg(Pow2Minus1(kMaxBoundBits));
@@ -618,8 +645,8 @@ int main() {
     Raw("},");
   }
 
-  // 6. Refusals at n = 8192.
-  Refusals(client, server, n, 8192);
+  // 6. Refusals on the default context.
+  Refusals(client, server, n, client.GetPolyModulusDegree());
 
   Raw(",\"measured\":{\"encryptMsPerCiphertext\":" + Num(encrypt_ms) +
       ",\"decryptMsPerCiphertext\":" + Num(decrypt_ms) +
@@ -628,20 +655,29 @@ int main() {
       ",\"noiseBudgetBitsAfterMultiply\":" + std::to_string(noise_after_multiply) +
       "}");
 
-  // 7. n = 16384: chain, round trip, arithmetic, the same refusals. The
-  // placeholders are invalid contexts (degree 4096) until the section fills
-  // them.
-  HEContext client16 = HEContext::CreateClient(4096);
-  HEContext server16 = HEContext::CreateClient(4096);
-  Raw(",\"n16384\":");
-  Degree16384(rng, &client16, &server16);
+  // 7. n = 16384 kPQ128: chain, round trip, arithmetic, the same refusals.
+  // The placeholders are invalid contexts (degree 4096) until the section
+  // fills them.
+  HEContext client2 = HEContext::CreateClient(4096);
+  HEContext server2 = HEContext::CreateClient(4096);
+  Raw(",\"second\":");
+  SecondContext(rng, 16384, HESecurityLevel::kPQ128, &client2, &server2);
 
-  // 8. Noise budget by multiplicative depth at both degrees.
+  // 8. Noise budget by multiplicative depth: the default context, the second
+  // context and n = 32768 kPQ192.
   Raw(",\"depth\":[");
   Depth(client, server, rng);
-  if (client16.IsValid() && server16.IsValid()) {
+  if (client2.IsValid() && server2.IsValid()) {
     Raw(",");
-    Depth(client16, server16, rng);
+    Depth(client2, server2, rng);
+  }
+  {
+    HEContext client3 = HEContext::CreateClient(4096);
+    HEContext server3 = HEContext::CreateClient(4096);
+    if (MakePair(32768, HESecurityLevel::kPQ192, &client3, &server3)) {
+      Raw(",");
+      Depth(client3, server3, rng);
+    }
   }
   Raw("]}");
   std::fwrite(out.data(), 1, out.size(), stdout);

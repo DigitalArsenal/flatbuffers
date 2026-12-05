@@ -42,8 +42,23 @@ export function getHEModule(): WasmHEModule | null;
 /** Get the last error message from WASM. */
 export function getLastError(): string;
 
-/** Default polynomial modulus degree (8192 slots, 128-bit security; 8192 or 16384) */
+/**
+ * Post-quantum security levels. Explicit coefficient modulus chains inside
+ * the SEAL 4.1.1 hestdparms.h quantum ceilings; classical tc128 is refused.
+ *   n = 8192:  PQ128 192 bits, PQ192 141 bits (additions only)
+ *   n = 16384: PQ128 384 bits, PQ192 284 bits
+ *   n = 32768: PQ128 826 bits, PQ192 570 bits
+ */
+export const HESecurityLevel: Readonly<{ PQ128: 1; PQ192: 2 }>;
+
+/** Default polynomial modulus degree: 16384 (8192, 16384 or 32768). */
 export const DEFAULT_POLY_MODULUS_DEGREE: number;
+
+/** Default security level: HESecurityLevel.PQ192. */
+export const DEFAULT_SECURITY_LEVEL: number;
+
+/** Default statistical security of floodNoise(): 40 bits. */
+export const DEFAULT_FLOOD_STATISTICAL_BITS: number;
 
 /**
  * HEContext provides homomorphic encryption operations.
@@ -60,16 +75,44 @@ export class HEContext {
 
   /**
    * Create a client context with full key pair.
-   * @param polyModulusDegree 8192 or 16384
+   * @param polyModulusDegree 8192, 16384 (default) or 32768
+   * @param securityLevel HESecurityLevel.PQ128 or PQ192 (default)
    */
-  static createClient(polyModulusDegree?: number): HEContext;
+  static createClient(polyModulusDegree?: number, securityLevel?: number): HEContext;
 
   /**
    * Create a client context from a deterministic seed.
    * @param seed 64-byte seed for deterministic key generation
    * @param polyModulusDegree Polynomial modulus degree
    */
-  static createClientFromSeed(seed: Uint8Array, polyModulusDegree?: number): HEContext;
+  static createClientFromSeed(seed: Uint8Array, polyModulusDegree?: number, securityLevel?: number): HEContext;
+
+  /** HESecurityLevel of this context. */
+  getSecurityLevel(): number;
+
+  /** Polynomial modulus degree (= batching slot count). */
+  getPolyModulusDegree(): number;
+
+  /** Coefficient modulus prime bit sizes, key-switching prime last. */
+  getCoeffModulusBits(): number[];
+
+  /** log2(q): the sum of getCoeffModulusBits(). */
+  getCoeffModulusBitCount(): number;
+
+  /** Remaining noise budget in bits (client only; -1 when unavailable). */
+  getNoiseBudget(ciphertext: Uint8Array): number;
+
+  /** Noise budget floodNoise(statisticalBits) requires. */
+  getFloodRequiredBudget(statisticalBits?: number): number;
+
+  /** Noise flooding before a result leaves the server (values unchanged). */
+  floodNoise(ciphertext: Uint8Array, statisticalBits?: number): Uint8Array;
+
+  /** Batched encryption of up to getPolyModulusDegree() int64 values. */
+  encryptInt64Vector(values: ArrayLike<bigint | number> | BigInt64Array, boundBits?: number): Uint8Array;
+
+  /** Decrypt every slot (client only). */
+  decryptInt64Vector(ciphertext: Uint8Array): BigInt64Array;
 
   /**
    * Create a server context from a public key.

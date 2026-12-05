@@ -18,9 +18,9 @@
     },
     "key_exchange": {
       "type": "string",
-      "enum": ["X25519", "Secp256k1", "P256"],
+      "enum": ["X25519", "Secp256k1", "P256", "X25519_MLKEM768", "MLKEM768", "MLKEM1024", "P384"],
       "default": "X25519",
-      "description": "Key exchange algorithm used for ECDH",
+      "description": "Key exchange algorithm (SDS ENC 1.0.3 KeyExchange ordinals): ECDH or a FIPS 203 KEM",
       "x-flatbuffer-type": "enum",
       "x-flatbuffer-enum-type": "byte",
       "x-flatbuffer-enum-values": {
@@ -35,12 +35,28 @@
         "P256": {
           "value": 2,
           "description": "NIST P-256/secp256r1 ECDH - 33-byte compressed public keys"
+        },
+        "X25519_MLKEM768": {
+          "value": 3,
+          "description": "Hybrid X25519 + ML-KEM-768 KEM with the X-Wing combiner of Go 1.26 crypto/hpke.MLKEM768X25519 (NIST Level 3). Recipient key: 32-byte X25519 || 1184-byte ML-KEM-768"
+        },
+        "MLKEM768": {
+          "value": 4,
+          "description": "FIPS 203 ML-KEM-768 (NIST Level 3); ephemeral_public_key empty, kem_ciphertext 1088 bytes"
+        },
+        "MLKEM1024": {
+          "value": 5,
+          "description": "FIPS 203 ML-KEM-1024 (NIST Level 5); ephemeral_public_key empty, kem_ciphertext 1568 bytes"
+        },
+        "P384": {
+          "value": 6,
+          "description": "NIST P-384/secp384r1 ECDH - 49-byte compressed public keys (flatbuffers extension beyond the ENC ordinals)"
         }
       }
     },
     "symmetric": {
       "type": "string",
-      "enum": ["AES_256_CTR"],
+      "enum": ["AES_256_CTR", "AES_256_GCM"],
       "default": "AES_256_CTR",
       "description": "Symmetric encryption algorithm",
       "x-flatbuffer-type": "enum",
@@ -49,12 +65,16 @@
         "AES_256_CTR": {
           "value": 0,
           "description": "AES-256 in CTR mode - size-preserving encryption"
+        },
+        "AES_256_GCM": {
+          "value": 1,
+          "description": "AES-256-GCM over the encrypted field spans; 16-byte auth_tag, AAD = the buffer with those spans zeroed"
         }
       }
     },
     "kdf": {
       "type": "string",
-      "enum": ["HKDF_SHA256"],
+      "enum": ["HKDF_SHA256", "HKDF_SHA384", "SHAKE256"],
       "default": "HKDF_SHA256",
       "description": "Key derivation function",
       "x-flatbuffer-type": "enum",
@@ -63,6 +83,14 @@
         "HKDF_SHA256": {
           "value": 0,
           "description": "HKDF with SHA-256 per RFC 5869"
+        },
+        "HKDF_SHA384": {
+          "value": 1,
+          "description": "HKDF with SHA-384 per RFC 5869"
+        },
+        "SHAKE256": {
+          "value": 2,
+          "description": "SHAKE256(BE32(len salt) || salt || BE32(len ikm) || ikm || info)"
         }
       }
     },
@@ -73,9 +101,9 @@
         "minimum": 0,
         "maximum": 255
       },
-      "minItems": 32,
+      "minItems": 0,
       "maxItems": 65,
-      "description": "Ephemeral public key bytes. Size depends on algorithm: 32 bytes for X25519, 33 bytes compressed for secp256k1/P256, or 65 bytes uncompressed.",
+      "description": "Ephemeral public key bytes: 32 for X25519 and X25519_MLKEM768 (the X25519 half), 33 compressed for secp256k1/P256, 49 for P384; empty for MLKEM768/MLKEM1024.",
       "x-flatbuffer-type": "[ubyte]",
       "x-flatbuffer-required": true
     },
@@ -131,6 +159,30 @@
       "minimum": 0,
       "description": "Optional Unix epoch timestamp in milliseconds when encryption was performed. Useful for key rotation policies and audit trails.",
       "x-flatbuffer-type": "ulong"
+    },
+    "kem_ciphertext": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 255
+      },
+      "minItems": 1088,
+      "maxItems": 1568,
+      "description": "FIPS 203 KEM ciphertext: 1088 bytes (ML-KEM-768, X25519_MLKEM768) or 1568 bytes (ML-KEM-1024). Absent for ECDH.",
+      "x-flatbuffer-type": "[ubyte]"
+    },
+    "auth_tag": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 255
+      },
+      "minItems": 16,
+      "maxItems": 16,
+      "description": "AES-256-GCM authentication tag (16 bytes) when symmetric is AES_256_GCM.",
+      "x-flatbuffer-type": "[ubyte]"
     }
   },
   "additionalProperties": false,

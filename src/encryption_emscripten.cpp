@@ -31,14 +31,21 @@
 // - ECDSA P-384 signatures (NIST, higher security)
 // - Per-field key/IV derivation
 // - Entropy injection
+// - SDS ENC 1.0.3 post-quantum path: X25519+ML-KEM-768 (X-Wing combiner),
+//   ML-KEM-768/1024 (FIPS 203, mlkem-native), AES-256-GCM, HKDF-SHA384,
+//   SHAKE256, SHA3-256, authenticated field encryption
 
 #include <emscripten.h>
-#include "flatbuffers/encryption.h"
+
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
+#include <vector>
 
-static const char* EMSCRIPTEN_CRYPTO_VERSION = "2.0.0";
+#include "flatbuffers/encryption.h"
+
+static const char* EMSCRIPTEN_CRYPTO_VERSION = "2.1.0";
 
 extern "C" {
 
@@ -581,6 +588,205 @@ void wasm_crypto_derive_symmetric_key(const uint8_t* shared_secret,
     flatbuffers::DeriveSymmetricKey(shared_secret, 32, context, context_size,
                                      key, salt, salt_size);
   }
+}
+
+// =============================================================================
+// SDS ENC 1.0.3 post-quantum path
+// =============================================================================
+
+// The reason the last KEM / authenticated-buffer call failed.
+static std::string g_kem_error;
+
+static int32_t KemStatus(const flatbuffers::EncryptionResult& r) {
+  g_kem_error = r.message;
+  return r.ok() ? 0 : -1;
+}
+
+static flatbuffers::KeyExchangeAlgorithm KemAlg(uint32_t alg) {
+  return static_cast<flatbuffers::KeyExchangeAlgorithm>(alg);
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_has_pqc() { return 1; }
+
+EMSCRIPTEN_KEEPALIVE
+const char* wasm_crypto_kem_error() { return g_kem_error.c_str(); }
+
+// out[0..3] = private key (seed), public key, KEM ciphertext and
+// encapsulation-randomness sizes; -1 if alg is not a KEM.
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_kem_sizes(uint32_t alg, uint32_t* out) {
+  const auto a = KemAlg(alg);
+  if (!out || !flatbuffers::IsKemAlgorithm(a)) return -1;
+  out[0] = static_cast<uint32_t>(flatbuffers::KemPrivateKeySize(a));
+  out[1] = static_cast<uint32_t>(flatbuffers::KemPublicKeySize(a));
+  out[2] = static_cast<uint32_t>(flatbuffers::KemCiphertextSize(a));
+  out[3] = static_cast<uint32_t>(flatbuffers::KemEncapsulationRandomSize(a));
+  return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_kem_keypair_from_seed(uint32_t alg, const uint8_t* seed,
+                                          uint32_t seed_size,
+                                          uint8_t* public_key) {
+  if (!public_key) return -1;
+  const auto kp = flatbuffers::KemKeyPairFromSeed(KemAlg(alg), seed, seed_size);
+  if (!kp.valid()) {
+    g_kem_error = "KEM key generation failed";
+    return -1;
+  }
+  memcpy(public_key, kp.public_key.data(), kp.public_key.size());
+  return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_kem_generate_keypair(uint32_t alg, uint8_t* private_key,
+                                         uint8_t* public_key) {
+  if (!private_key || !public_key) return -1;
+  auto kp = flatbuffers::KemGenerateKeyPair(KemAlg(alg));
+  if (!kp.valid()) {
+    g_kem_error = "KEM key generation failed";
+    return -1;
+  }
+  memcpy(private_key, kp.private_key.data(), kp.private_key.size());
+  memcpy(public_key, kp.public_key.data(), kp.public_key.size());
+  memset(kp.private_key.data(), 0, kp.private_key.size());
+  return 0;
+}
+
+// randomness may be null (CSPRNG). Writes the 32-byte shared secret, the
+// ephemeral public key (32 bytes for X25519_MLKEM768, nothing otherwise) and
+// the KEM ciphertext.
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_kem_encapsulate(
+    uint32_t alg, const uint8_t* public_key, uint32_t public_key_size,
+    const uint8_t* randomness, uint32_t randomness_size, uint8_t* shared_secret,
+    uint8_t* ephemeral_public_key, uint8_t* kem_ciphertext) {
+  if (!shared_secret || !kem_ciphertext) return -1;
+  flatbuffers::KemEncapsulation enc;
+  const auto r =
+      flatbuffers::KemEncapsulate(KemAlg(alg), public_key, public_key_size,
+                                  &enc, randomness, randomness_size);
+  if (KemStatus(r) != 0) return -1;
+  memcpy(shared_secret, enc.shared_secret.data(), enc.shared_secret.size());
+  if (!enc.ephemeral_public_key.empty()) {
+    if (!ephemeral_public_key) return -1;
+    memcpy(ephemeral_public_key, enc.ephemeral_public_key.data(),
+           enc.ephemeral_public_key.size());
+  }
+  memcpy(kem_ciphertext, enc.kem_ciphertext.data(), enc.kem_ciphertext.size());
+  memset(enc.shared_secret.data(), 0, enc.shared_secret.size());
+  return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_kem_decapsulate(uint32_t alg, const uint8_t* private_key,
+                                    uint32_t private_key_size,
+                                    const uint8_t* ephemeral_public_key,
+                                    uint32_t ephemeral_public_key_size,
+                                    const uint8_t* kem_ciphertext,
+                                    uint32_t kem_ciphertext_size,
+                                    uint8_t* shared_secret) {
+  return KemStatus(flatbuffers::KemDecapsulate(
+      KemAlg(alg), private_key, private_key_size, ephemeral_public_key,
+      ephemeral_public_key_size, kem_ciphertext, kem_ciphertext_size,
+      shared_secret));
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_sha3_256(const uint8_t* data, uint32_t size,
+                             uint8_t* hash) {
+  return flatbuffers::Sha3_256Hash(data, size, hash) ? 0 : -1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_shake256(const uint8_t* data, uint32_t size, uint8_t* out,
+                             uint32_t out_size) {
+  return flatbuffers::Shake256(data, size, out, out_size) ? 0 : -1;
+}
+
+// kdf: ENC KDF ordinal (0 HKDF-SHA256, 1 HKDF-SHA384, 2 SHAKE256).
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_kdf(uint32_t kdf, const uint8_t* ikm, uint32_t ikm_size,
+                        const uint8_t* salt, uint32_t salt_size,
+                        const uint8_t* info, uint32_t info_size, uint8_t* okm,
+                        uint32_t okm_size) {
+  if (kdf > 2) return -1;
+  return flatbuffers::DeriveKeyWithKDF(
+             static_cast<flatbuffers::KeyDerivationFunction>(kdf), ikm,
+             ikm_size, salt, salt_size, info, info_size, okm, okm_size)
+             ? 0
+             : -1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_aes_gcm_encrypt(const uint8_t* key, const uint8_t* nonce,
+                                    const uint8_t* aad, uint32_t aad_size,
+                                    uint8_t* data, uint32_t size,
+                                    uint8_t* tag) {
+  return flatbuffers::AesGcmEncrypt(key, nonce, aad, aad_size, data, size, tag)
+             ? 0
+             : -1;
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_aes_gcm_decrypt(const uint8_t* key, const uint8_t* nonce,
+                                    const uint8_t* aad, uint32_t aad_size,
+                                    uint8_t* data, uint32_t size,
+                                    const uint8_t* tag) {
+  return flatbuffers::AesGcmDecrypt(key, nonce, aad, aad_size, data, size, tag)
+             ? 0
+             : -1;
+}
+
+// Authenticated field encryption (encryption.h EncryptBufferAuthenticated)
+// with the context created by wasm_crypto_encryption_create.
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_encrypt_buffer_gcm(uint8_t* buffer, uint32_t buffer_size,
+                                       const uint8_t* schema,
+                                       uint32_t schema_size, void* ctx,
+                                       uint32_t record_index,
+                                       const uint8_t* nonce_start,
+                                       const uint8_t* aad, uint32_t aad_size,
+                                       uint8_t* tag) {
+  if (!ctx) return -1;
+  return KemStatus(flatbuffers::EncryptBufferAuthenticated(
+      buffer, buffer_size, schema, schema_size,
+      *static_cast<flatbuffers::EncryptionContext*>(ctx), record_index,
+      nonce_start, aad, aad_size, tag));
+}
+
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_decrypt_buffer_gcm(uint8_t* buffer, uint32_t buffer_size,
+                                       const uint8_t* schema,
+                                       uint32_t schema_size, void* ctx,
+                                       uint32_t record_index,
+                                       const uint8_t* nonce_start,
+                                       const uint8_t* aad, uint32_t aad_size,
+                                       const uint8_t* tag) {
+  if (!ctx) return -1;
+  return KemStatus(flatbuffers::DecryptBufferAuthenticated(
+      buffer, buffer_size, schema, schema_size,
+      *static_cast<flatbuffers::EncryptionContext*>(ctx), record_index,
+      nonce_start, aad, aad_size, tag));
+}
+
+// Writes up to max (offset, length) pairs; returns the span count, -1 on
+// error.
+EMSCRIPTEN_KEEPALIVE
+int32_t wasm_crypto_encrypted_spans(const uint8_t* buffer, uint32_t buffer_size,
+                                    const uint8_t* schema, uint32_t schema_size,
+                                    uint32_t* out, uint32_t max) {
+  std::vector<std::pair<uint32_t, uint32_t>> spans;
+  if (KemStatus(flatbuffers::GetEncryptedSpans(buffer, buffer_size, schema,
+                                               schema_size, &spans)) != 0) {
+    return -1;
+  }
+  for (size_t i = 0; out && i < spans.size() && i < max; ++i) {
+    out[2 * i] = spans[i].first;
+    out[2 * i + 1] = spans[i].second;
+  }
+  return static_cast<int32_t>(spans.size());
 }
 
 }  // extern "C"

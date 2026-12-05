@@ -157,6 +157,9 @@ export {
   getHEModule,
   getLastError as getHELastError,
   DEFAULT_POLY_MODULUS_DEGREE,
+  DEFAULT_SECURITY_LEVEL,
+  DEFAULT_FLOOD_STATISTICAL_BITS,
+  HESecurityLevel,
   WasmHEModule,
 } from "./he-context.js";
 

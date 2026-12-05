@@ -88,6 +88,63 @@ members, has its own key stream. A table or string shared by offset is
 encrypted once. `(key, record_index)` must be unique per buffer: give each
 record encrypted under one key its own `record_index`.
 
+### Post-quantum key exchange and AES-256-GCM (SDS ENC 1.0.3)
+
+The ENC enums use the SDS v1.318.0 ENC 1.0.3 ordinals:
+
+| Enum | Values |
+|---|---|
+| KeyExchange | X25519 = 0, Secp256k1 = 1, P256 = 2, X25519_MLKEM768 = 3, MLKEM768 = 4, MLKEM1024 = 5 (P384 = 6 is a flatbuffers extension) |
+| SymmetricAlgo | AES_256_CTR = 0, AES_256_GCM = 1 |
+| KDF | HKDF_SHA256 = 0, HKDF_SHA384 = 1, SHAKE256 = 2 |
+
+NIST Level 3 is X25519_MLKEM768 + HKDF_SHA384 + AES_256_GCM, the defaults of
+`EncryptionContext.forPostQuantumEncryption` in flatc-wasm.
+
+**KEMs** (FIPS 203 ML-KEM; OpenSSL 3.5 in native builds, mlkem-native v1.0.0
+with Crypto++ in flatc-wasm, byte-identical):
+
+| KeyExchange | Private key | Public key | EPHEMERAL_PUBLIC_KEY | KEM_CIPHERTEXT |
+|---|---|---|---|---|
+| X25519_MLKEM768 | 32-byte seed | 32 B X25519 \|\| 1184 B ML-KEM-768 (1216 B) | 32 B X25519 | 1088 B |
+| MLKEM768 | 64-byte seed d \|\| z | 1184 B | empty | 1088 B |
+| MLKEM1024 | 64-byte seed d \|\| z | 1568 B | empty | 1568 B |
+
+X25519_MLKEM768 is Go 1.26 `crypto/hpke.MLKEM768X25519()` (X-Wing): the
+32-byte seed expands with SHAKE256 to a 64-byte ML-KEM-768 seed and a 32-byte
+X25519 private key, and the shared secret is
+
+    ss = SHA3-256(ss_MLKEM768 || ss_X25519 || ct_X25519 || pk_X25519 || 5c 2e 2f 2f 5e 5c)
+
+Go's hpke orders the public key ML-KEM || X25519 and its enc
+ct_ML-KEM || ct_X25519. ENC keeps the X25519 part first and carries the two
+halves in EPHEMERAL_PUBLIC_KEY and KEM_CIPHERTEXT.
+
+**Session key** = KDF(ss, no salt, info = CONTEXT), 32 bytes. HKDF_SHA256 and
+HKDF_SHA384 are RFC 5869. SHAKE256 is
+SHAKE256(BE32(|salt|) || salt || BE32(|ikm|) || ikm || info). `flatbuffers::HKDF`
+(HKDF-SHA256) is unchanged.
+
+**AES_256_GCM field encryption** (`EncryptBufferAuthenticated` /
+`DecryptBufferAuthenticated`) encrypts the same instances as format 3, as
+one GCM message:
+
+```
+record key = HKDF-SHA256(session key, no salt, "flatbuffers-buffer-gcm" || BE32(record_index))
+nonce      = NONCE_START + record_index   (96-bit big-endian addition)
+message    = the encrypted instances' bytes, in buffer order
+AAD        = the whole buffer with those bytes zeroed || caller AAD
+AUTH_TAG   = the 16-byte GCM tag
+```
+
+The buffer stays the same size and readable. A changed ciphertext byte, a
+changed byte anywhere else in the buffer, another record index or other AAD
+fails the tag, and the buffer is left untouched. AES_256_CTR under a
+post-quantum session is format 3 with the session key.
+
+`wasm/test/test_pqc_and_quantum_he.mjs` checks the native library, flatc-wasm
+and Go 1.26 (`crypto/hpke`, `crypto/mlkem`) against each other byte for byte.
+
 ### Format 2 (legacy)
 
 Format 2 (flatc-wasm 26.1.34 and earlier C++ callers) encrypted every

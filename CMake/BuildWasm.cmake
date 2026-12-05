@@ -210,6 +210,22 @@ if(EMSCRIPTEN)
     "_wasm_crypto_ed25519_sign"
     "_wasm_crypto_ed25519_verify"
     "_wasm_crypto_derive_symmetric_key"
+    # SDS ENC 1.0.3 post-quantum path
+    "_wasm_crypto_has_pqc"
+    "_wasm_crypto_kem_sizes"
+    "_wasm_crypto_kem_keypair_from_seed"
+    "_wasm_crypto_kem_generate_keypair"
+    "_wasm_crypto_kem_encapsulate"
+    "_wasm_crypto_kem_decapsulate"
+    "_wasm_crypto_kem_error"
+    "_wasm_crypto_sha3_256"
+    "_wasm_crypto_shake256"
+    "_wasm_crypto_kdf"
+    "_wasm_crypto_aes_gcm_encrypt"
+    "_wasm_crypto_aes_gcm_decrypt"
+    "_wasm_crypto_encrypt_buffer_gcm"
+    "_wasm_crypto_decrypt_buffer_gcm"
+    "_wasm_crypto_encrypted_spans"
     # Encrypted conversion exports
     "_wasm_json_to_binary_encrypted"
     "_wasm_binary_to_json_decrypted"
@@ -243,6 +259,17 @@ if(EMSCRIPTEN)
     "_wasm_he_negate"
     "_wasm_he_add_plain"
     "_wasm_he_multiply_plain"
+    "_wasm_he_context_create_client_ex"
+    "_wasm_he_context_create_client_seeded_ex"
+    "_wasm_he_security_level"
+    "_wasm_he_poly_degree"
+    "_wasm_he_coeff_modulus_bits"
+    "_wasm_he_noise_budget"
+    "_wasm_he_flood_required_budget"
+    "_wasm_he_last_error_code"
+    "_wasm_he_flood_noise"
+    "_wasm_he_encrypt_int64_vector"
+    "_wasm_he_decrypt_int64_vector"
   )
 
   string(JOIN "," EXPORTED_FUNCS_STR ${WASM_EXPORTED_FUNCTIONS})
@@ -264,6 +291,9 @@ if(EMSCRIPTEN)
     set(CRYPTOPP_DISABLE_AESNI ON CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(cryptopp-cmake)
   endif()
+
+  # FIPS 203 ML-KEM-768/1024 for the Crypto++ backend (Crypto++ has none).
+  include(${CMAKE_CURRENT_LIST_DIR}/MlkemNative.cmake)
 
   # Fetch Brotli for embedded runtime decompression
   if(NOT TARGET brotlidec)
@@ -374,7 +404,7 @@ if(EMSCRIPTEN)
     target_link_libraries(flatc_wasm PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   else()
     target_compile_definitions(flatc_wasm PRIVATE FLATBUFFERS_USE_CRYPTOPP=1)
-    target_link_libraries(flatc_wasm PRIVATE cryptopp)
+    target_link_libraries(flatc_wasm PRIVATE cryptopp flatbuffers_mlkem)
   endif()
   target_link_libraries(flatc_wasm PRIVATE brotlidec brotlicommon)
   target_link_options(flatc_wasm PRIVATE ${WASM_COMMON_LINK_OPTIONS} -sEXPORT_ES6=1 -fexceptions -sDISABLE_EXCEPTION_THROWING=0)
@@ -411,7 +441,7 @@ if(EMSCRIPTEN)
     target_link_libraries(flatc_wasm_inline PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   else()
     target_compile_definitions(flatc_wasm_inline PRIVATE FLATBUFFERS_USE_CRYPTOPP=1)
-    target_link_libraries(flatc_wasm_inline PRIVATE cryptopp)
+    target_link_libraries(flatc_wasm_inline PRIVATE cryptopp flatbuffers_mlkem)
   endif()
   target_link_libraries(flatc_wasm_inline PRIVATE brotlidec brotlicommon)
   target_link_options(flatc_wasm_inline PRIVATE ${WASM_COMMON_LINK_OPTIONS} -sEXPORT_ES6=1 -sSINGLE_FILE=1 -fexceptions -sDISABLE_EXCEPTION_THROWING=0)
@@ -460,9 +490,12 @@ module.exports.default = createModule;
       FLATBUFFERS_USE_CRYPTOPP=1
       FLATBUFFERS_HE_USE_SEAL=1
     )
-    target_link_libraries(flatc_wasm_he PRIVATE cryptopp brotlidec brotlicommon seal)
+    target_link_libraries(flatc_wasm_he PRIVATE cryptopp flatbuffers_mlkem brotlidec brotlicommon seal)
 
-    # HE-specific link options with larger memory for SEAL
+    # HE-specific link options with larger memory for SEAL. The post-quantum
+    # default context is n = 16384 (four times the old n = 8192) and n = 32768
+    # is supported: its client keys alone are about 150 MB for three lanes.
+    # 2 GB keeps every pointer below 2^31 for the JavaScript i32 glue.
     set(WASM_HE_LINK_OPTIONS
       -sWASM=1
       -sWASM_BIGINT=1
@@ -470,7 +503,7 @@ module.exports.default = createModule;
       -sEXPORT_NAME=FlatcWasmHE
       -sALLOW_MEMORY_GROWTH=1
       -sINITIAL_MEMORY=64MB
-      -sMAXIMUM_MEMORY=512MB
+      -sMAXIMUM_MEMORY=2GB
       -sSTACK_SIZE=2MB
       "-sEXPORTED_FUNCTIONS=[${HE_EXPORTED_FUNCS_STR},_main]"
       -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,getValue,setValue,UTF8ToString,stringToUTF8,lengthBytesUTF8,FS,PATH,callMain,stackSave,stackRestore,HEAPU8
@@ -638,7 +671,7 @@ module.exports.default = createModule;
   target_compile_options(flatc_wasm_wasi PRIVATE
     -fexceptions
   )
-  target_link_libraries(flatc_wasm_wasi PRIVATE cryptopp)
+  target_link_libraries(flatc_wasm_wasi PRIVATE cryptopp flatbuffers_mlkem)
   target_link_options(flatc_wasm_wasi PRIVATE
     -sSTANDALONE_WASM=1
     -sPURE_WASI=1
@@ -798,7 +831,7 @@ file(WRITE \"\${OUTPUT}\" \"\${digest}  flatc-wasi.wasm\\n\")
       FLATBUFFERS_HE_USE_SEAL=1
     )
     target_compile_options(flatc_wasm_wasi_he PRIVATE -fexceptions)
-    target_link_libraries(flatc_wasm_wasi_he PRIVATE cryptopp seal)
+    target_link_libraries(flatc_wasm_wasi_he PRIVATE cryptopp flatbuffers_mlkem seal)
     target_link_options(flatc_wasm_wasi_he PRIVATE
       -sSTANDALONE_WASM=1
       -sPURE_WASI=1
@@ -807,7 +840,7 @@ file(WRITE \"\${OUTPUT}\" \"\${digest}  flatc-wasi.wasm\\n\")
       "-sEXPORTED_FUNCTIONS=[${WASI_HE_EXPORTED_FUNCS_STR}]"
       -sALLOW_MEMORY_GROWTH=1
       -sINITIAL_MEMORY=64MB
-      -sMAXIMUM_MEMORY=512MB
+      -sMAXIMUM_MEMORY=2GB
       -sSTACK_SIZE=2MB
       -fexceptions
       -sDISABLE_EXCEPTION_THROWING=0

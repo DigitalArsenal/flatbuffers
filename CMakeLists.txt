@@ -157,6 +157,8 @@ if(FLATBUFFERS_USE_CRYPTOPP)
   set(CRYPTOPP_BUILD_TESTING OFF CACHE BOOL "" FORCE)
   set(CRYPTOPP_INSTALL OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(cryptopp-cmake)
+  # Crypto++ has no FIPS 203 ML-KEM: mlkem-native supplies it.
+  include(CMake/MlkemNative.cmake)
   add_definitions(-DFLATBUFFERS_USE_CRYPTOPP=1)
   message(STATUS "Using Crypto++ for encryption")
 endif()
@@ -699,7 +701,7 @@ if(FLATBUFFERS_BUILD_FLATLIB)
 
   # Link Crypto++ if enabled
   if(FLATBUFFERS_USE_CRYPTOPP)
-    target_link_libraries(flatbuffers PUBLIC cryptopp)
+    target_link_libraries(flatbuffers PUBLIC cryptopp flatbuffers_mlkem)
   endif()
 
   # Link SEAL if enabled
@@ -730,7 +732,7 @@ if(FLATBUFFERS_BUILD_FLATC)
 
   # Link Crypto++ if enabled
   if(FLATBUFFERS_USE_CRYPTOPP)
-    target_link_libraries(flatc PRIVATE cryptopp)
+    target_link_libraries(flatc PRIVATE cryptopp flatbuffers_mlkem)
   endif()
 
   # Link SEAL if enabled
@@ -776,7 +778,7 @@ if(FLATBUFFERS_BUILD_SHAREDLIB)
   target_link_libraries(flatbuffers_shared PRIVATE $<BUILD_INTERFACE:ProjectConfig>)
   # Link Crypto++ if enabled
   if(FLATBUFFERS_USE_CRYPTOPP)
-    target_link_libraries(flatbuffers_shared PUBLIC cryptopp)
+    target_link_libraries(flatbuffers_shared PUBLIC cryptopp flatbuffers_mlkem)
   endif()
   # Link SEAL if enabled
   if(FLATBUFFERS_USE_SEAL)
@@ -850,7 +852,7 @@ if(FLATBUFFERS_BUILD_TESTS)
 
   # Link Crypto++ if enabled
   if(FLATBUFFERS_USE_CRYPTOPP)
-    target_link_libraries(flattests PRIVATE cryptopp)
+    target_link_libraries(flattests PRIVATE cryptopp flatbuffers_mlkem)
   endif()
 
   # Link OpenSSL if enabled
@@ -952,7 +954,7 @@ if(FLATBUFFERS_BUILD_TESTS)
     target_link_libraries(flattests_he PRIVATE seal)
   endif()
   if(FLATBUFFERS_USE_CRYPTOPP)
-    target_link_libraries(flattests_he PRIVATE cryptopp)
+    target_link_libraries(flattests_he PRIVATE cryptopp flatbuffers_mlkem)
   endif()
   if(FLATBUFFERS_USE_OPENSSL)
     target_link_libraries(flattests_he PRIVATE OpenSSL::SSL OpenSSL::Crypto)
@@ -977,13 +979,37 @@ if(FLATBUFFERS_BUILD_TESTS)
     target_link_libraries(flattests_encryption PRIVATE seal)
   endif()
   if(FLATBUFFERS_USE_CRYPTOPP)
-    target_link_libraries(flattests_encryption PRIVATE cryptopp)
+    target_link_libraries(flattests_encryption PRIVATE cryptopp flatbuffers_mlkem)
   endif()
   if(FLATBUFFERS_USE_OPENSSL)
     target_link_libraries(flattests_encryption PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   endif()
   if(FLATBUFFERS_CODE_SANITIZE)
     add_fsanitize_to_target(flattests_encryption ${FLATBUFFERS_CODE_SANITIZE})
+  endif()
+
+  # Command-line driver of the SDS ENC 1.0.3 post-quantum path (KEMs, ENC
+  # KDFs, authenticated buffers) for wasm/test/test_pqc_and_quantum_he.mjs,
+  # which compares it with flatc-wasm and Go 1.26.
+  add_executable(flattests_pqc_interop
+    ${FlatBuffers_Library_SRCS}
+    tests/pqc_interop_tool.cpp
+  )
+  target_link_libraries(flattests_pqc_interop PRIVATE $<BUILD_INTERFACE:ProjectConfig>)
+  target_include_directories(flattests_pqc_interop PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
+    src
+    tests
+  )
+  if(FLATBUFFERS_USE_SEAL)
+    target_link_libraries(flattests_pqc_interop PRIVATE seal)
+  endif()
+  if(FLATBUFFERS_USE_CRYPTOPP)
+    target_link_libraries(flattests_pqc_interop PRIVATE cryptopp flatbuffers_mlkem)
+  endif()
+  if(FLATBUFFERS_USE_OPENSSL)
+    target_link_libraries(flattests_pqc_interop PRIVATE OpenSSL::SSL OpenSSL::Crypto)
   endif()
 
   # The same tests against the portable fallback backend (neither Crypto++ nor

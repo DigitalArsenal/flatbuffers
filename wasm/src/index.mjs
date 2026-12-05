@@ -97,6 +97,35 @@ export {
   // Buffer encryption
   encryptBuffer,
   decryptBuffer,
+  // Post-quantum (SDS ENC 1.0.3): ENC enum ordinals, ML-KEM / X-Wing KEMs,
+  // KDFs, AES-256-GCM
+  KeyExchange,
+  SymmetricAlgo,
+  KDF,
+  AES_GCM_NONCE_SIZE,
+  AES_GCM_TAG_SIZE,
+  KEM_SHARED_SECRET_SIZE,
+  MLKEM_SEED_SIZE,
+  MLKEM768_PUBLIC_KEY_SIZE,
+  MLKEM768_CIPHERTEXT_SIZE,
+  MLKEM1024_PUBLIC_KEY_SIZE,
+  MLKEM1024_CIPHERTEXT_SIZE,
+  X25519_MLKEM768_SEED_SIZE,
+  X25519_MLKEM768_PUBLIC_KEY_SIZE,
+  XWING_LABEL,
+  hasPostQuantum,
+  kemSizes,
+  kemKeyPairFromSeed,
+  kemGenerateKeyPair,
+  kemEncapsulate,
+  kemDecapsulate,
+  sha3_256,
+  shake256,
+  deriveKeyWithKDF,
+  deriveEncSessionKey,
+  aesGcmEncrypt,
+  aesGcmDecrypt,
+  encryptedFieldSpans,
 } from "./encryption.mjs";
 
 // Legacy aliases for backward compatibility
@@ -158,6 +187,9 @@ export {
   getHEModule,
   getLastError as getHELastError,
   DEFAULT_POLY_MODULUS_DEGREE,
+  DEFAULT_SECURITY_LEVEL,
+  DEFAULT_FLOOD_STATISTICAL_BITS,
+  HESecurityLevel,
 } from "./he-context.mjs";
 
 // HE Key Bridge (HD wallet → HE keys)

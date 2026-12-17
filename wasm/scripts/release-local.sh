@@ -23,6 +23,12 @@ if [ -z "$DRY" ]; then
   npm whoami >/dev/null 2>&1 || npm login
 fi
 mkdir "$WORK" || { echo "$WORK exists: another release is running, or an old one can be deleted" >&2; exit 1; }
+PACKAGE=
+finish() {
+  if [ -n "$PACKAGE" ] && [ -s "$PACKAGE" ]; then return; fi
+  rm -rf "$WORK"
+}
+trap finish EXIT
 mkdir "$WORK/release" "$WORK/home"
 # act asks for a default image when it finds no settings file.
 mkdir -p "$WORK/home/config/act" && touch "$WORK/home/config/act/actrc"
@@ -60,7 +66,8 @@ echo "== tested package $PACKAGE"
 echo "   dist-tag $TAG, $INTEGRITY"
 if [ -n "$DRY" ]; then echo "Dry run: not published"; exit 0; fi
 
-npm publish "$PACKAGE" --access public --tag "$TAG" --ignore-scripts
+PUBLISH=(npm publish "$PACKAGE" --access public --tag "$TAG" --ignore-scripts)
+"${PUBLISH[@]}" || { echo "Not published. No rebuild is needed, repeat: ${PUBLISH[*]}" >&2; exit 1; }
 for _ in $(seq 30); do
   LIVE=$(npm view "flatc-wasm@$VERSION" dist.integrity --prefer-online 2>/dev/null || true)
   [ -n "$LIVE" ] && break
@@ -68,3 +75,4 @@ for _ in $(seq 30); do
 done
 [ "$LIVE" = "$INTEGRITY" ] || { echo "npm does not show this package yet: '$LIVE'" >&2; exit 1; }
 echo "== flatc-wasm@$VERSION is live on npm"
+PACKAGE=

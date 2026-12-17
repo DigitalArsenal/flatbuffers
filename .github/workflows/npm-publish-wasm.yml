@@ -75,6 +75,16 @@ jobs:
           echo "Using npm dist-tag '$TAG' for flatc-wasm@$VERSION"
         working-directory: wasm
 
+      # npm accepts provenance only from a GitHub-hosted run. A local run (act sets
+      # ACT) hands the tested package to wasm/scripts/release-local.sh instead.
+      - name: Pack for the local release
+        if: ${{ env.ACT }}
+        run: |
+          npm pack --ignore-scripts --pack-destination /release
+          echo "${{ steps.dist_tag.outputs.tag }}" > /release/dist-tag
+        working-directory: wasm
+
       - name: Publish
+        if: ${{ !env.ACT }}
         run: npm publish --access public --provenance --tag "${{ steps.dist_tag.outputs.tag }}" --ignore-scripts
         working-directory: wasm

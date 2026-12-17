@@ -1516,6 +1516,17 @@ cmake --build build --target wasm_build_and_serve
 
 ---
 
+### Releasing to npm
+
+Releases run on a maintainer's machine. Merge the version change, push its tag, then run one command:
+
+```bash
+git tag wasm-v26.2.2 && git push origin wasm-v26.2.2
+wasm/scripts/release-local.sh wasm-v26.2.2
+```
+
+It runs the tagged `npm-publish-wasm.yml` workflow with [act](https://github.com/nektos/act) and Docker, then publishes the package that run built and tested. npm opens the browser once for approval. `--dry-run` takes any pushed branch or tag and stops before npm.
+
 ## TypeScript Support
 
 Full TypeScript definitions are included:

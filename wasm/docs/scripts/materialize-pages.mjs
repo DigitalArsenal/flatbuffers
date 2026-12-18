@@ -6,6 +6,7 @@ import { posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const PRESERVED_PAGES_INPUTS = Object.freeze([
+  ".nojekyll",
   "CNAME",
   "docs-html",
   "mkdocs.yml",

@@ -18,7 +18,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createDecipheriv, createHash, hkdfSync } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { WASI } from 'node:wasi';
 import { fileURLToPath } from 'node:url';
@@ -59,7 +59,7 @@ const CONTRACT_EXPORTS = [
   'flatc_last_error_ptr', 'flatc_last_error_len',
   'flatc_vfs_put', 'flatc_vfs_remove', 'flatc_vfs_clear',
   'flatc_schema_add', 'flatc_schema_remove',
-  'flatc_json_to_binary', 'flatc_binary_to_json',
+  'flatc_json_to_binary', 'flatc_binary_to_json', 'flatc_encrypted_spans',
 ];
 
 const enc = new TextEncoder();
@@ -454,6 +454,36 @@ async function runnerPpeBinary(files) {
   return runnerPpe;
 }
 
+// Every kind of field that can carry (encrypted), at the root and in tables
+// inside a vector. BLANK is absent from the record, EMPTY is present and empty.
+const SEALED_SCHEMA = `attribute "encrypted";
+struct Point { X: double; Y: double; }
+table Contact { ROLE: string; EMAIL: string (encrypted); PHONES: [string] (encrypted); }
+table Card { KEY_ID: string; NAME: string (encrypted); AGE: ushort (encrypted); HOME: Point (encrypted);
+  PHOTO: [ubyte] (encrypted); CONTACTS: [Contact]; BLANK: string (encrypted); EMPTY: string (encrypted); }
+root_type Card;
+file_identifier "CARD";
+`;
+const SEALED_RECORD = {
+  KEY_ID: 'key-1', NAME: 'Zoë', AGE: 41, HOME: { X: 1.5, Y: -2.25 }, PHOTO: [1, 2, 3, 4, 5],
+  CONTACTS: [{ ROLE: 'home', EMAIL: 'z@example.org', PHONES: ['1', '22'] }, { ROLE: 'work', EMAIL: 'w@example.org' }],
+  EMPTY: '',
+};
+
+// Seals `record` with the package's own EncryptionContext and lists its spans.
+async function packageSeal(record, key, nonceStart, aad) {
+  const { FlatcRunner } = await import('../src/runner.mjs');
+  const enc = await import('../src/encryption.mjs');
+  await enc.loadEncryptionWasm();
+  const runner = await FlatcRunner.init();
+  const bfbs = runner._generateEncryptionSchema({ entry: '/card.fbs', files: { '/card.fbs': SEALED_SCHEMA } });
+  const sealed = new Uint8Array(record);
+  const ctx = new enc.EncryptionContext(key, nonceStart);
+  const tag = ctx.encryptBufferAuthenticated(sealed, bfbs, 7, aad);
+  ctx.destroy?.();
+  return { sealed, tag, spans: enc.encryptedFieldSpans(record, bfbs) };
+}
+
 // Deterministic PRNG (mulberry32).
 function rng(seed) {
   let t = seed >>> 0;
@@ -737,6 +767,70 @@ async function scenarios(rt) {
     }
     assert.ok(rejected > 0, 'no mutation was rejected');
     assert.ok(nestedCaught > 0, 'no corruption was caught inside a nested buffer');
+  });
+
+  await t('encrypted spans let a host open what the package sealed', async () => {
+    const card = await f.schemaAdd('CARD/main.fbs', SEALED_SCHEMA);
+    assert.ok(card.id > 0, card.error);
+    const plain = await f.toBinary(card.id, JSON.stringify(SEALED_RECORD));
+    const spansOf = async (bin, options = 0, label) => {
+      const out = await f.convert('flatc_encrypted_spans', card.id, bin, options, label);
+      return Array.from({ length: out.length / 8 }, (_, i) => [u32(out, i * 8), u32(out, i * 8 + 4)]);
+    };
+    const spans = await spansOf(plain, 0, 'card-spans');
+    const found = spans.map(([o, l]) => Buffer.from(plain.subarray(o, o + l)).toString('hex')).sort();
+    const home = Buffer.alloc(16);
+    home.writeDoubleLE(1.5, 0);
+    home.writeDoubleLE(-2.25, 8);
+    assert.deepEqual(found, [Buffer.from('Zoë'), Buffer.from([41, 0]), home, Buffer.from([1, 2, 3, 4, 5]),
+      Buffer.from('z@example.org'), Buffer.from('w@example.org'), Buffer.from('1'), Buffer.from('22')]
+      .map((b) => b.toString('hex')).sort());
+
+    // The host side: Node's AES-256-GCM over the reported spans.
+    const key = new Uint8Array(32).fill(9);
+    const nonceStart = new Uint8Array(12).fill(3);
+    const aad = enc.encode('reader-list');
+    const pkg = await packageSeal(plain, key, nonceStart, aad);
+    assert.deepEqual(spans, pkg.spans.map(([o, l]) => [o, l]));
+    assert.deepEqual(await spansOf(pkg.sealed), spans, 'spans change when the fields are encrypted');
+    const index = Buffer.from([0, 0, 0, 7]);
+    const recordKey = Buffer.from(hkdfSync('sha256', key, Buffer.alloc(0),
+      Buffer.concat([Buffer.from('flatbuffers-buffer-gcm'), index]), 32));
+    const nonce = Buffer.from(nonceStart);
+    nonce[11] += 7;
+    const clear = Buffer.from(pkg.sealed);
+    for (const [o, l] of spans) clear.fill(0, o, o + l);
+    const gcm = createDecipheriv('aes-256-gcm', recordKey, nonce);
+    gcm.setAAD(Buffer.concat([clear, aad]));
+    gcm.setAuthTag(pkg.tag);
+    const message = Buffer.concat([gcm.update(Buffer.concat(spans.map(([o, l]) => pkg.sealed.subarray(o, o + l)))), gcm.final()]);
+    const opened = Uint8Array.from(pkg.sealed);
+    let pos = 0;
+    for (const [o, l] of spans) {
+      opened.set(message.subarray(pos, pos + l), o);
+      pos += l;
+    }
+    assert.deepEqual(opened, plain);
+
+    const prefixed = await f.toBinary(card.id, JSON.stringify(SEALED_RECORD), OPT.SIZE_PREFIXED);
+    const inPrefixed = await spansOf(prefixed, OPT.SIZE_PREFIXED);
+    assert.deepEqual(inPrefixed.map(([o, l]) => Buffer.from(prefixed.subarray(o, o + l)).toString('hex')).sort(), found);
+
+    const bare = await f.convertRaw('flatc_encrypted_spans', mpe, await f.toBinary(mpe, JSON.stringify(MPE_FULL)), 0, 0);
+    assert.deepEqual([bare.status, bare.outLen], [OK, 0], 'a type without encrypted fields has no spans');
+    for (let cut = 0; cut < plain.length; cut += 3) {
+      const r = await f.convertRaw('flatc_encrypted_spans', card.id, plain.subarray(0, cut), 0, 4096);
+      assert.ok(r.status === OK || r.status === ERR.INVALID_BINARY, `cut ${cut}: status ${r.status}`);
+    }
+    const next = rng(0x829);
+    for (let i = 0; i < 300; i++) {
+      const bad = Uint8Array.from(plain);
+      for (let k = 0; k < 4; k++) bad[Math.floor(next() * bad.length)] = Math.floor(next() * 256);
+      const r = await f.convertRaw('flatc_encrypted_spans', card.id, bad, 0, 4096);
+      assert.ok(r.status === OK || r.status === ERR.INVALID_BINARY, `damaged: status ${r.status}`);
+      if (r.status !== OK) continue;
+      for (let o = 0; o < r.outLen; o += 8) assert.ok(u32(r.out, o) + u32(r.out, o + 4) <= bad.length, 'span outside the buffer');
+    }
   });
 
   await t('random JSON never traps', async () => {

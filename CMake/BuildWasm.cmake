@@ -705,7 +705,6 @@ module.exports.default = createModule;
     ${CMAKE_SOURCE_DIR}/src/reflection.cpp
     ${CMAKE_SOURCE_DIR}/src/util.cpp
     ${CMAKE_SOURCE_DIR}/src/options.cpp
-    ${CMAKE_SOURCE_DIR}/src/encryption.cpp
   )
   set(WASI_CONVERTER_EXPORTED_FUNCTIONS
     "_malloc"
@@ -721,7 +720,6 @@ module.exports.default = createModule;
     "_flatc_schema_remove"
     "_flatc_json_to_binary"
     "_flatc_binary_to_json"
-    "_flatc_encrypted_spans"
   )
   string(JOIN "," WASI_CONVERTER_EXPORTS_STR ${WASI_CONVERTER_EXPORTED_FUNCTIONS})
 
@@ -747,9 +745,6 @@ module.exports.default = createModule;
   )
   # No exceptions: Emscripten's JS exception support would add env imports.
   target_compile_options(flatc_wasi PRIVATE -fno-exceptions)
-  # Only the search for (encrypted) fields is used from encryption.cpp, so it
-  # needs no crypto library; the host does the encryption.
-  target_compile_options(flatc_wasi PRIVATE -UFLATBUFFERS_USE_OPENSSL)
   target_link_options(flatc_wasi PRIVATE
     -sSTANDALONE_WASM=1
     -sPURE_WASI=1

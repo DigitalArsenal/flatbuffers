@@ -811,6 +811,58 @@ static void TestEncryptedVectorsAndStructs() {
 
 // An (encrypted) field the walker cannot encrypt in place is refused with an
 // error before any byte changes, never skipped in plaintext.
+// GetEncryptedSpans: marked fields only, or every field that holds a value;
+// never a value that a readable field shares.
+static void TestSpanRules() {
+  std::cout << "Testing span rules..." << std::endl;
+  const char* schema = R"(
+    attribute "encrypted";
+    struct P { x: double; y: double; }
+    table In { role: string; mail: string (encrypted); }
+    union U { In }
+    table T { id: string; name: string (encrypted); n: int; at: P;
+              list: [In]; u: U; raw: [ubyte]; tags: [string]; none: string; }
+    root_type T;)";
+  const char* json = R"({ id: "id-1", name: "Zoe", n: 7, at: {x: 1, y: 2},
+    list: [{role: "home", mail: "a@b"}, {role: "work"}], u_type: "In",
+    u: {role: "u", mail: "u@b"}, raw: [1, 2, 3], tags: ["t1", "t22"] })";
+  std::vector<uint8_t> bfbs, plain;
+  TEST_TRUE(Compile(schema, json, &bfbs, &plain));
+  auto texts = [&](bool all) {
+    std::vector<std::pair<uint32_t, uint32_t>> spans;
+    TEST_TRUE(flatbuffers::GetEncryptedSpans(plain.data(), plain.size(),
+                                             bfbs.data(), bfbs.size(), &spans,
+                                             all).ok());
+    std::multiset<std::string> out;
+    for (const auto& s : spans) {
+      out.insert(std::string(
+          reinterpret_cast<const char*>(plain.data()) + s.first, s.second));
+    }
+    return out;
+  };
+  TEST_TRUE((texts(false) == std::multiset<std::string>{"Zoe", "a@b", "u@b"}));
+  auto all = texts(true);
+  TEST_TRUE(all.size() == 12);  // the ten below, n and at
+  for (const char* t : {"id-1", "Zoe", "home", "a@b", "work", "u", "u@b",
+                        "t1", "t22", "\x01\x02\x03"}) {
+    TEST_TRUE(all.count(t) == 1);
+  }
+
+  flatbuffers::FlatBufferBuilder b;
+  auto shared = b.CreateString("same");
+  auto start = b.StartTable();
+  b.AddOffset(4, shared);  // id
+  b.AddOffset(6, shared);  // name (encrypted)
+  b.Finish(flatbuffers::Offset<flatbuffers::Table>(b.EndTable(start)));
+  std::vector<std::pair<uint32_t, uint32_t>> spans;
+  TEST_TRUE(!flatbuffers::GetEncryptedSpans(b.GetBufferPointer(), b.GetSize(),
+                                            bfbs.data(), bfbs.size(), &spans)
+                 .ok());
+  TEST_TRUE(flatbuffers::GetEncryptedSpans(b.GetBufferPointer(), b.GetSize(),
+                                           bfbs.data(), bfbs.size(), &spans,
+                                           true).ok() && spans.size() == 1);
+}
+
 static void TestUnsupportedFieldsRefused() {
   std::cout << "Testing unsupported (encrypted) fields are refused..."
             << std::endl;
@@ -1383,6 +1435,7 @@ int main(int argc, char* argv[]) {
   TestRecordIndex();
   TestSharedTableAndString();
   TestEncryptedVectorsAndStructs();
+  TestSpanRules();
   TestUnsupportedFieldsRefused();
   TestMalformedInput();
   TestGeneratedHelperFixtures(fixtures_dir, write_fixtures);

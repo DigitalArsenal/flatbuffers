@@ -3493,6 +3493,10 @@ struct CipherV3 {
   std::set<uint64_t> regions;
   // When set, every encrypted instance's [start, start + length).
   std::map<uint64_t, uint64_t>* spans = nullptr;
+  // Treat every field that holds a value as (encrypted).
+  bool all_fields = false;
+  // Where readable strings and vectors start (collected with spans).
+  std::set<uint64_t> readable;
 };
 
 bool InBounds(const CipherV3& c, uint64_t pos, uint64_t len) {
@@ -3651,6 +3655,45 @@ const reflection::Field* UnionTypeField(const reflection::Object* object,
   return nullptr;
 }
 
+// Holds a value itself: neither a table, a vector of tables, a union nor a
+// union's type.
+bool IsLeaf(const CipherV3& c, const reflection::Field* field) {
+  auto type = field->type();
+  auto base = type->base_type();
+  if (base == reflection::BaseType::Vector) base = type->element();
+  if (base == reflection::BaseType::Obj) {
+    auto nested = ObjectAt(c.schema, type->index());
+    return nested && nested->is_struct();
+  }
+  return base != reflection::BaseType::UType &&
+         base != reflection::BaseType::Union;
+}
+
+// Remembers where a field that stays readable keeps its string or vector.
+bool NoteReadable(CipherV3& c, const reflection::Field* field, uint64_t loc) {
+  auto type = field->type();
+  uint64_t start = 0, len = 0;
+  if (type->base_type() == reflection::BaseType::String) {
+    if (!StringBytes(c, loc, &start, &len)) return false;
+    c.readable.insert(start);
+  } else if (type->base_type() == reflection::BaseType::Vector) {
+    if (type->element() == reflection::BaseType::String) {
+      uint64_t data = 0, count = 0;
+      if (!VectorElements(c, loc, sizeof(uoffset_t), &data, &count)) return false;
+      for (uint64_t i = 0; i < count; i++) {
+        if (!StringBytes(c, data + i * sizeof(uoffset_t), &start, &len)) {
+          return false;
+        }
+        c.readable.insert(start);
+      }
+    } else {
+      if (!Follow(c, loc, &start)) return false;
+      c.readable.insert(start + sizeof(uoffset_t));
+    }
+  }
+  return true;
+}
+
 EncryptionResult WalkTable(CipherV3& c, const reflection::Object* object,
                            uint64_t table, int depth);
 
@@ -3696,11 +3739,12 @@ EncryptionResult WalkTable(CipherV3& c, const reflection::Object* object,
     uint64_t loc = 0;
     if (!FieldLoc(c, table, field, &loc)) return Malformed(object, field);
     if (loc == 0) continue;
-    if (IsFieldEncrypted(field)) {
+    if (IsFieldEncrypted(field) || (c.all_fields && IsLeaf(c, field))) {
       auto result = CryptField(c, object, field, loc);
       if (!result.ok()) return result;
       continue;
     }
+    if (c.spans && !NoteReadable(c, field, loc)) return Malformed(object, field);
     auto type = field->type();
     switch (type->base_type()) {
       case reflection::BaseType::Obj: {
@@ -3858,7 +3902,8 @@ EncryptionResult CipherBuffer(uint8_t* buffer, size_t buffer_size,
 EncryptionResult CollectEncryptedSpans(uint8_t* buffer, size_t buffer_size,
                                        const uint8_t* schema,
                                        size_t schema_size,
-                                       std::map<uint64_t, uint64_t>* spans) {
+                                       std::map<uint64_t, uint64_t>* spans,
+                                       bool all_fields = false) {
   if (!buffer || buffer_size < sizeof(uoffset_t) ||
       buffer_size > static_cast<size_t>(FLATBUFFERS_MAX_BUFFER_SIZE)) {
     return Fail(EncryptionError::kInvalidBuffer, "Invalid buffer");
@@ -3886,6 +3931,7 @@ EncryptionResult CollectEncryptedSpans(uint8_t* buffer, size_t buffer_size,
   c.schema = schema_root;
   c.apply = false;
   c.spans = spans;
+  c.all_fields = all_fields;
   const uint64_t root = ReadScalar<uoffset_t>(buffer);
   if (!InBounds(c, root, sizeof(soffset_t))) {
     return Fail(EncryptionError::kInvalidBuffer, "Root offset out of bounds");
@@ -3898,6 +3944,11 @@ EncryptionResult CollectEncryptedSpans(uint8_t* buffer, size_t buffer_size,
       return Fail(
           EncryptionError::kInvalidBuffer,
           "Encrypted fields overlap at offset " + std::to_string(span.first));
+    }
+    if (c.readable.count(span.first)) {
+      return Fail(EncryptionError::kInvalidBuffer,
+                  "An encrypted field shares its value with a readable one at "
+                  "offset " + std::to_string(span.first));
     }
     end = span.first + span.second;
   }
@@ -3983,12 +4034,13 @@ bool DeriveEncSessionKey(KeyDerivationFunction kdf,
 
 EncryptionResult GetEncryptedSpans(
     const uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
-    size_t schema_size, std::vector<std::pair<uint32_t, uint32_t>>* spans) {
+    size_t schema_size, std::vector<std::pair<uint32_t, uint32_t>>* spans,
+    bool all_fields) {
   if (!spans) return Fail(EncryptionError::kInvalidBuffer, "No output");
   std::map<uint64_t, uint64_t> found;
   // The dry run never writes to the buffer.
   auto result = CollectEncryptedSpans(const_cast<uint8_t*>(buffer), buffer_size,
-                                      schema, schema_size, &found);
+                                      schema, schema_size, &found, all_fields);
   if (!result.ok()) return result;
   spans->clear();
   for (const auto& span : found) {

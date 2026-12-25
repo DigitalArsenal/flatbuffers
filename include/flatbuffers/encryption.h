@@ -652,10 +652,18 @@ bool DeriveEncSessionKey(KeyDerivationFunction kdf,
  * The [offset, length) of every encrypted instance in a buffer (the fields
  * EncryptBuffer format 3 and EncryptBufferAuthenticated encrypt), in buffer
  * order. For implementations in other languages and for tests.
+ *
+ * With `all_fields` the schema's (encrypted) attributes do not matter: every
+ * scalar, string, struct and vector is listed, nested tables included. Offsets,
+ * lengths and union types stay readable, so the buffer stays a FlatBuffer.
+ *
+ * Refuses a buffer in which a listed instance is also the value of a field
+ * that is not listed (a shared string): encrypting it would change both.
  */
 EncryptionResult GetEncryptedSpans(
     const uint8_t* buffer, size_t buffer_size, const uint8_t* schema,
-    size_t schema_size, std::vector<std::pair<uint32_t, uint32_t>>* spans);
+    size_t schema_size, std::vector<std::pair<uint32_t, uint32_t>>* spans,
+    bool all_fields = false);
 
 /**
  * Authenticated field encryption (SymmetricAlgo AES_256_GCM). The same

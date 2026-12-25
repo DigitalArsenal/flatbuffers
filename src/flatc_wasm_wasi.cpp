@@ -14,8 +14,10 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "flatbuffers/encryption.h"
 #include "flatbuffers/flatbuffers.h"
 #include "flatbuffers/flexbuffers.h"
 #include "flatbuffers/idl.h"
@@ -621,4 +623,52 @@ FLATC_API int32_t flatc_binary_to_json(int32_t schema_id, const uint8_t* bin,
   if (err) return Fail(kErrJsonGeneration, err);
   return CopyOut(reinterpret_cast<const uint8_t*>(text.data()), text.size(),
                  out, out_cap, out_len);
+}
+
+// ---------------------------------------------------------------------------
+// Field encryption
+// ---------------------------------------------------------------------------
+
+FLATC_API int32_t flatc_encrypted_spans(int32_t schema_id, const uint8_t* bin,
+                                        uint32_t bin_len, uint32_t options,
+                                        uint8_t* out, uint32_t out_cap,
+                                        uint32_t* out_len) {
+  using flatbuffers::uoffset_t;
+  State& s = S();
+  s.error.clear();
+  if (!out_len || (!bin && bin_len) || (!out && out_cap)) {
+    return Fail(kErrInvalidArgument, "null pointer argument");
+  }
+  *out_len = 0;
+  int32_t status;
+  if (!ValidOptions(options, &status)) return status;
+  Schema* schema = FindSchema(schema_id);
+  if (!schema) {
+    return Fail(kErrSchemaNotFound,
+                "no schema " + flatbuffers::NumToString(schema_id));
+  }
+  uint32_t start = 0;
+  if (options & kOptSizePrefixed) {
+    start = sizeof(uoffset_t);
+    if (bin_len < start ||
+        static_cast<uint64_t>(flatbuffers::ReadScalar<uoffset_t>(bin)) +
+                start !=
+            bin_len) {
+      return Fail(kErrInvalidBinary, "size prefix does not match the buffer");
+    }
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> spans;
+  // The walk checks every offset it follows, so ciphertext and damaged input
+  // are safe here.
+  const auto result = flatbuffers::GetEncryptedSpans(
+      bin + start, bin_len - start, schema->bfbs.data(), schema->bfbs.size(),
+      &spans);
+  if (!result.ok()) return Fail(kErrInvalidBinary, result.message);
+
+  std::vector<uint8_t> bytes(spans.size() * 2 * sizeof(uint32_t));
+  for (size_t i = 0; i < spans.size(); i++) {
+    flatbuffers::WriteScalar(bytes.data() + i * 8, spans[i].first + start);
+    flatbuffers::WriteScalar(bytes.data() + i * 8 + 4, spans[i].second);
+  }
+  return CopyOut(bytes.data(), bytes.size(), out, out_cap, out_len);
 }

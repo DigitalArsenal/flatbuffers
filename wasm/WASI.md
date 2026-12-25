@@ -49,6 +49,7 @@ with no JavaScript glue.
 | `flatc_schema_remove` | `(id) -> status` | |
 | `flatc_json_to_binary` | `(id, json, json_len, options, out, out_cap, out_len_ptr) -> status` | |
 | `flatc_binary_to_json` | `(id, bin, bin_len, options, out, out_cap, out_len_ptr) -> status` | |
+| `flatc_encrypted_spans` | `(id, bin, bin_len, options, out, out_cap, out_len_ptr) -> status` | see [Field encryption](#field-encryption) |
 
 ## Status codes
 
@@ -118,6 +119,23 @@ do not affect a schema already added.
 it: the reflection verifier (depth 64, 1,000,000 tables), then nested
 FlatBuffers, FlexBuffers and union types, which that verifier leaves open.
 The file identifier is not checked.
+
+## Field encryption
+
+`flatc_encrypted_spans` reports where the `(encrypted)` fields of a buffer are,
+so a host can encrypt or decrypt them in place with its own AES-256-GCM. The
+module holds no key and does no encryption.
+
+- The result is a list of `u32 offset, u32 length` pairs, little-endian, in
+  buffer order. Offsets count from `bin`, size prefix included.
+- `SIZE_PREFIXED` is the only option that matters here.
+- It works on plain and on encrypted buffers: neither lengths nor offsets
+  change when a field is encrypted.
+- A buffer without such fields gives an empty list.
+
+The message, key, nonce and additional data are those of
+`EncryptBufferAuthenticated` (`include/flatbuffers/encryption.h`); they cover
+the buffer without its size prefix.
 
 ## Layout
 
